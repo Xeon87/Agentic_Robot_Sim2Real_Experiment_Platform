@@ -7,7 +7,8 @@ This module builds the same height map the simulation's "real-like" camera gives
 camera_heightmap, V4.9.2) from real data:
 
   depth frames (fused) + intrinsics K + hand-eye T_base_cam  ->  points in base_link
-  YOLOE masks (dilated a little, the smaller mask wins where masks overlap)  ->  which object each point belongs to
+  flying pixels at depth edges (between an object and its background) removed first
+  YOLOE masks (1 px inside their rim, the smaller mask wins where masks overlap)  ->  which object each point belongs to
   points of the robot itself (arm link capsules + gripper boxes)  ->  removed
   the table plane fitted through the unmasked points: heights are measured from the local table (a hand-eye error
   of 0.3 deg tilts the table by ~3 mm over its width; the tilt is reported)
@@ -26,14 +27,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "V4.13"
+VERSION = "V4.13.1"
 MARKER = "V4.13 REAL HEIGHT MAP"
 RES_M = 0.003
 STRIDE_PX = 2
 OBJ_MIN_H_M = 0.003            # a masked point this far above the table belongs to the object
 FREE_MIN_H_M = 0.012           # an unmasked point must be this high to count as an (unidentified) obstacle
 UNID_MIN_CELLS = 6
-MASK_DILATE_PX = 3
+EDGE_SPECK_MAX_CELLS = 40       # an unmasked patch touching a named object and smaller than this = depth edge artefact
+MIN_DEPTH_COVERAGE = 0.40       # depth cells / the mask's footprint estimate below this -> the box is added
+MASK_DILATE_PX = -1             # V4.13 check: only the mask inside (1 px in) - its rim carries D435i flying depths
 ROBOT_LINK_RADIUS_M = 0.075
 ROBOT_BOX_MARGIN_M = 0.020
 DEFAULT_BOUNDS = (-0.80, -0.10, -0.45, 0.45)
@@ -71,23 +74,70 @@ def backproject(depth, K, T_base_cam, stride=STRIDE_PX):
     return P, (vv, uu)
 
 
-def label_image(masks: Sequence[np.ndarray], shape, dilate_px=MASK_DILATE_PX):
+def remove_flying_pixels(depth, K=None, max_slope=4.0, min_jump_m=0.010, edge_m=0.020, support_m=0.005):
+    """D435i flying pixels: at a depth edge the sensor returns depths between the object and what is behind it; those
+    points form a false surface almost parallel to the viewing rays.  A pixel whose local depth slope (central
+    differences, metres of depth per metre of pixel footprint d / f) exceeds max_slope (~76 deg from facing the
+    camera) and whose neighbours differ by more than min_jump_m is set to 0 (no depth).  Real surfaces facing the
+    camera - also the inner wall and floor of a cup seen through its opening - have small slopes and stay.  In an
+    edge region (depth range > edge_m in 5 x 5) a pixel with fewer than 3 of 8 neighbours within support_m of its
+    depth is an isolated mixed pixel and goes too (real surfaces are continuous).
+    -> (filtered depth, number of removed pixels)"""
+    d = np.asarray(depth, np.float32)
+    valid = np.isfinite(d) & (d > 0.05)
+    dz = np.where(valid, d, np.float32(np.nan))
+    f = float(K["fx"]) if K else 600.0
+    gx = np.full(d.shape, np.nan, np.float32)
+    gy = np.full(d.shape, np.nan, np.float32)
+    gx[:, 1:-1] = (dz[:, 2:] - dz[:, :-2]) / 2.0
+    gy[1:-1, :] = (dz[2:, :] - dz[:-2, :]) / 2.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        g = np.sqrt(np.nan_to_num(gx) ** 2 + np.nan_to_num(gy) ** 2)
+        slope = g / np.maximum(dz / f, 1e-6)
+        fly = valid & (slope > max_slope) & (2.0 * g > min_jump_m)
+        # isolated pixels in an edge region (fewer than 3 of the 8 neighbours within support_m of their depth):
+        # mixed depths that are not a smooth band
+        cv2 = _cv2()
+        big = np.where(valid, d, np.float32(1e6))
+        small = np.where(valid, d, np.float32(0.0))
+        k5 = np.ones((5, 5), np.uint8)
+        edge = valid & ((cv2.dilate(small, k5) - cv2.erode(big, k5)) > edge_m)
+        sup = np.zeros(d.shape, np.int16)
+        pad = np.pad(dz, 1, constant_values=np.nan)
+        H_, W_ = d.shape
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                nb = pad[1 + dy:1 + dy + H_, 1 + dx:1 + dx + W_]
+                sup += (np.abs(nb - dz) <= support_m).astype(np.int16)
+        fly |= edge & (sup < 3)
+    out = np.where(valid, d, np.float32(0.0)).astype(np.float32)
+    out[fly] = 0.0
+    return out, int(fly.sum())
+
+
+def label_image(masks: Sequence[np.ndarray], shape, dilate_px=None):
     """-> int image (-1 = no mask): mask k = its index; larger masks painted first so a small object standing in a big
     one (an egg in a cup) keeps its own pixels"""
     L = np.full(shape[:2], -1, int)
     order = sorted(range(len(masks)), key=lambda k: -int(np.asarray(masks[k]).sum()))
-    cv2 = _cv2() if dilate_px > 0 else None
+    dilate_px = int(MASK_DILATE_PX if dilate_px is None else dilate_px)
+    cv2 = _cv2() if dilate_px != 0 else None
     for k in order:
         m = np.asarray(masks[k]).astype(np.uint8)
         if m.shape[:2] != tuple(shape[:2]):
             continue
-        if cv2 is not None:
+        if cv2 is not None and dilate_px > 0:
             m = cv2.dilate(m, np.ones((2 * dilate_px + 1, 2 * dilate_px + 1), np.uint8))
+        elif cv2 is not None and dilate_px < 0:  # V4.13: only the mask's inside (its rim pixels carry flying depths)
+            m = cv2.erode(m, np.ones((2 * -dilate_px + 1, 2 * -dilate_px + 1), np.uint8))
         L[m > 0] = k
-    for k in order:                          # the undilated masks win over a neighbour's dilated rim
-        m = np.asarray(masks[k]).astype(bool)
-        if m.shape[:2] == tuple(shape[:2]):
-            L[m] = k
+    if dilate_px > 0:
+        for k in order:                      # the undilated masks win over a neighbour's dilated rim
+            m = np.asarray(masks[k]).astype(bool)
+            if m.shape[:2] == tuple(shape[:2]):
+                L[m] = k
     return L
 
 
@@ -193,6 +243,7 @@ def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str
     """-> (G49.HeightMap with .known / .Hu / .noisy, {name: world points (N, 3)}, stats)"""
     import NERO_V49_Geometry as G49
     names = [str(n) for n in names]
+    depth, n_flying = remove_flying_pixels(depth, K)
     P, (vv, uu) = backproject(depth, K, T_base_cam, stride)
     n_all = len(P)
     keep = robot_keep_mask(P, joint_origins, robot_boxes) if (len(joint_origins) or len(robot_boxes)) else np.ones(n_all, bool)
@@ -227,16 +278,39 @@ def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str
     H, own, known = _fill_holes(H, own, known)
     # unmasked high cells -> connected "unidentified" obstacles; tiny specks (flying pixels at edges) dropped
     names_all = list(names)
+    n_rim = 0
+    if (own == UNK).any() and len(names):           # an object's own rim (outside its 1 px eroded mask): unmasked
+        cv2 = _cv2()                                # high cells next to it, not lower than it by > 10 mm, join it
+        for _pass in range(2):
+            Ho = np.where((own >= 0) & (own < UNK), H, -1e6).astype(np.float32)
+            nb_max = cv2.dilate(Ho, np.ones((3, 3), np.uint8))
+            nb_own = np.full(own.shape, -1, int)
+            for k in range(len(names)):
+                mk = cv2.dilate(((own == k) & (H >= nb_max - 1e-6)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                nb_own[mk & (nb_own < 0)] = k
+            join = (own == UNK) & (nb_own >= 0) & (H >= nb_max - 0.010)
+            if not join.any():
+                break
+            own[join] = nb_own[join]
+            n_rim += int(join.sum())
     unk = own == UNK
+    n_edge = 0
     if unk.any():
         cv2 = _cv2()
         n_c, comp = cv2.connectedComponents(unk.astype(np.uint8), connectivity=8)
+        named_cells = ((own >= 0) & (own < UNK)).astype(np.uint8)
+        near_named = cv2.dilate(named_cells, np.ones((5, 5), np.uint8)) > 0          # within 2 cells of an object
         for c_ in range(1, n_c):
             m = comp == c_
-            if int(m.sum()) >= UNID_MIN_CELLS:
+            n_m = int(m.sum())
+            # flying pixels at an object's silhouette (depth between the object and the background, outside the
+            # mask): a small patch hugging a named object is dropped, not turned into an obstacle
+            edge = n_m < EDGE_SPECK_MAX_CELLS and bool((m & near_named).any())
+            if n_m >= UNID_MIN_CELLS and not edge:
                 names_all.append(f"unidentified_{len(names_all) - len(names) + 1}")
                 own[m] = len(names_all) - 1
             else:
+                n_edge += int(edge)
                 H[m], own[m] = float(table_z), -1
     hm = G49.HeightMap(x0, y0, res, H, own, names_all, table_z)
     hm.known = known
@@ -246,7 +320,10 @@ def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str
     pts = {n: P[obj & (lab == k)] for k, n in enumerate(names)}
     stats = {"table_plane": None if plane is None else {k: v for k, v in plane.items() if k != "abc"},
              "points": n_all, "robot_points_removed": n_robot, "cells_seen": int(known.sum()),
-             "cells_unseen": int((~known).sum()), "unidentified": names_all[len(names):]}
+             "cells_unseen": int((~known).sum()), "unidentified": names_all[len(names):],
+             "edge_specks_dropped": n_edge, "flying_pixels_removed": n_flying, "rim_cells_joined": n_rim,
+             "masks_wrong_size": [names[k] for k, m in enumerate(masks)
+                                  if np.asarray(m).shape[:2] != np.asarray(depth).shape[:2]]}
     return hm, pts, stats
 
 
@@ -307,6 +384,19 @@ def side_fn_from_points(pts: Dict[str, np.ndarray], cam_xy, band_m=0.004, latera
             rows.append(row)
         return rows
     return fn
+
+
+def depth_coverage(hm, name, size_mm):
+    """cells of the object in the map / the area its detection mask suggests (an ellipse in the size box): low on
+    dark, shiny or transparent objects where the D435i returns holes; None without a size"""
+    try:
+        sa, sb = [float(v) / 1000.0 for v in (size_mm or [])[:2]]
+    except Exception:
+        return None
+    area = math.pi / 4.0 * sa * sb
+    if area <= 1e-6:
+        return None
+    return float(len(hm.cells_of(name))) * hm.res * hm.res / area
 
 
 def paint_box(hm, name, center_xy, size_mm, yaw_deg, top_z):

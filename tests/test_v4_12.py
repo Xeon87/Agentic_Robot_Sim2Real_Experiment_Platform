@@ -94,15 +94,15 @@ class V412(unittest.TestCase):
         import NERO_V411_Sim_DOE as D
         import NERO_V489_General_Pick_Place as GP
         for v in (C.VERSION, D.VERSION, GP.VERSION):
-            self.assertIn(v, ("V4.12", "V4.13"))
+            self.assertIn(v, ("V4.12", "V4.13", "V4.13.1"))
         with open(os.path.join(HERE, "VERSION")) as f:
-            self.assertIn(f.read().strip(), ("V4.12", "V4.13"))
+            self.assertIn(f.read().strip(), ("V4.12", "V4.13", "V4.13.1"))
 
     def test_k1_plan_mode_blocks_motion(self):
         import inspect
         import NERO_V489_General_Pick_Place as GP
         src = inspect.getsource(GP)
-        i = src.index('if mode in ("plan", "hover") and name in (')
+        i = src.index('if (mode in ("plan", "hover") and name in (')          # V4.13.1: + plan-mode park
         self.assertIn("execute_motion_chunk", src[i:i + 200])                 # plan / hover never move
 
     def test_k2_geometry(self):

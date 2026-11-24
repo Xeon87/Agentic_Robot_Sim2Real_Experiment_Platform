@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-VERSION = "V4.13"
+VERSION = "V4.13.1"
 MARKER_V493 = "V4.9.3 TASK-START RECOVERY + SAFETY STOP + SINGULARITY + EGG ROLL"
 MARKER_V4101 = "V4.10.1 PITCH CHANGE + RIGID TWIN HOLD + BRIDGE FIX"
 MARKER_V4102 = "V4.10.2 RIGID WELD HOLD IN THE GUI SIMULATION"
@@ -40,6 +40,7 @@ MARKER_V4112 = "V4.11.2 DOE FINAL-STATE SNAPSHOTS + RUN TRACE"
 MARKER_V4113 = "V4.11.3 SAFETY-STOP RECORD + SIM PYTHON FOR PICTURES + RETRY + END-TO-END RATE"
 MARKER_V412 = "H1 V2 MOTION CHUNKS + ANY APPROACH DIRECTION + STABILITY + LIFT PROBE"
 MARKER_V413 = "V4.13 SIM2REAL: H1 V1 PROFILE ON THE REAL ARM + REAL HEIGHT MAP"
+MARKER_V4131 = "V4.13.1 REAL CHECK: FLYING PIXELS + DEPTH HOLES + SOFT-OBJECT HOLD + PLAN MODE PARK"
 MARKER_V491 = "V4.9.1 DENSE LINES + REACHABILITY"
 MARKER_V492 = "V4.9.2 REAL-LIKE PERCEPTION + LLM EVAL + COMPACT OUTPUTS"
 MARKER = "V4.8.9 GENERAL PICK&PLACE CHUNK LLM"
@@ -1827,8 +1828,9 @@ def run_general_pick_place(io, task, mode="execute", agent=None, llm_cfg=None, r
                 except Exception:
                     args = {}
                 emit(f"[V4.8.9 CHUNK #{steps}] {name}({json.dumps(args, ensure_ascii=False)})")
-                if mode in ("plan", "hover") and name in ("execute_grasp_chunk", "execute_place_chunk",
-                                                          "execute_motion_chunk"):          # V4.12: motion too
+                if (mode in ("plan", "hover") and name in ("execute_grasp_chunk", "execute_place_chunk",
+                                                           "execute_motion_chunk")) \
+                        or (mode == "plan" and name == "verify_and_park_chunk"):   # V4.12 motion; V4.13 plan: no park
                     res = {"ok": True, "dry_run": True, "tool": name, "note": f"skipped physical execution in mode={mode}"}
                 else:
                     res = sk.run_tool(name, args)
@@ -2098,6 +2100,8 @@ DESC_LEGEND = {                        # V4.9.2: sent once per task instead of i
                     "+b, -b; a missing direction was not measured",
     "open_cavity": "the surface inside the footprint is lower than its rim (measured from above)",
     "unchanged": "the object has not moved since the previous look; its full description is in that result",
+    "depth_incomplete": "the depth camera returned few points on this object; its footprint includes the detector's "
+                        "box as a solid block (the real shape may be smaller)",
     "stability_estimate": "from the seen shape assuming uniform density: estimated centre of mass, horizontal distance "
                           "from it to the nearest footprint edge, the tilt at which the object would tip over, and "
                           "height / narrowest footprint width",

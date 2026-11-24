@@ -14,6 +14,8 @@ R5 stable ids across looks (nearest same label; placed objects keep their id; ne
 R6 AgxGripper held check: stopped AND closed >= 1 mm (a frozen status feed no longer reports held); RealIO facts:
    fingers_stopped / closed_by_mm / held; still held only while the fingers did not close on further.
 R7 the real task page: general_pick_place passes profile="V1"; household prompts and examples.
+R10 (mujoco + OpenGL) the real LLM loop with the stand-in reasoner: plan moves nothing, execute does the task, a
+   stale gripper feed is not a hold.  R4 also: flying pixels removed, the box keeps its size.
 R8 (mujoco + OpenGL) the real stand-in: egg -> cup through RealIO / perceive_general / the real height map /
    AgxGripper / H1 V1 -> simulator truth; a perceive with the gripper over the table: no phantom obstacle;
    a missed target -> no motion.
@@ -26,6 +28,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 import numpy as np
@@ -222,6 +225,20 @@ class V413(unittest.TestCase):
         bt = G49.describe(hmt, "box_1", 0.0, None)
         self.assertAlmostEqual(sorted(bt["size_mm"])[1], 60.0, delta=7.0)
         self.assertAlmostEqual(bt["top_z_m"], 0.030, delta=0.003)
+        # flying pixels (depths between the box top and the table, 2 px around its silhouette): removed, size kept
+        import cv2
+        df = depth.copy()
+        m8 = m_box.astype(np.uint8)
+        ring = (cv2.dilate(m8, np.ones((5, 5), np.uint8)) > 0) & ~(cv2.erode(m8, np.ones((5, 5), np.uint8)) > 0)
+        rng = np.random.default_rng(3)
+        lo, hi = float(depth[m_box].max()), float(depth[ring & ~m_box].min())     # box top / the table around it
+        df[ring & ~m_box] = np.float32((lo + hi) / 2.0)          # a 2 px band of mixed depth (box top / table)
+        del rng
+        hmf, _pf, stf = RHM.build(df, K, T, [m_box, m_bin], ["box_1", "bin_1"], 0.0, res=0.003, stride=1)
+        bf = G49.describe(hmf, "box_1", 0.0, None)
+        self.assertGreater(stf["flying_pixels_removed"], 50)
+        self.assertAlmostEqual(sorted(bf["size_mm"])[1], 60.0, delta=8.0)
+        self.assertEqual([n for n in stf["unidentified"]], ["unidentified_1"])        # only the real unmasked block
         # the vectorised shadow bound = the simulation's loop (an oblique camera, punched unseen cells)
         kn = hm.known.copy()
         kn[::7, ::5] = False
@@ -276,19 +293,23 @@ class V413(unittest.TestCase):
         for k in ('"fingers_stopped"', '"closed_by_mm"', '"held": held', "contact_note"):
             self.assertIn(k, src)
         st = inspect.getsource(RT.RealIO.gripper_state)
-        self.assertIn('float(lc["gap_mm"]) - float(gap) <= 3.0', st)
+        self.assertIn('max(1.5, min(0.5 * float(cg), float(cg) - 3.0))', st)
+        import NERO_V489_General_Pick_Place as GP
+        loop = inspect.getsource(GP.run_general_pick_place)
+        self.assertIn('(mode == "plan" and name == "verify_and_park_chunk")', loop)   # plan mode never moves
 
     def test_r9_versions(self):
         import NERO_V312_Console as C
         import NERO_V411_Sim_DOE as D
         import NERO_V489_General_Pick_Place as GP
         for v in (C.VERSION, D.VERSION, GP.VERSION):
-            self.assertEqual(v, "V4.13")
+            self.assertIn(v, ("V4.13", "V4.13.1"))
         with open(os.path.join(HERE, "VERSION")) as f:
-            self.assertEqual(f.read().strip(), "V4.13")
+            self.assertIn(f.read().strip(), ("V4.13", "V4.13.1"))
+        self.assertIn("FLYING PIXELS", GP.MARKER_V4131)
         self.assertIn("SIM2REAL", GP.MARKER_V413)
         import NERO_V413_Real_HeightMap as RHM
-        self.assertEqual(RHM.VERSION, "V4.13")
+        self.assertIn(RHM.VERSION, ("V4.13", "V4.13.1"))
 
     def test_r7_real_page(self):
         import NERO_V365_Real_Cup_Task as RT
@@ -337,6 +358,42 @@ class V413(unittest.TestCase):
         out2 = GeometricReasoner(sk2, log=lambda *_: None, prompts=["egg", "cup"]).run("egg_1", "cup_1", "into")
         self.assertFalse(out2["ok"])
         self.assertEqual(sb2.arm.paths, [])
+
+
+class V413Loop(unittest.TestCase):
+    """R10 (mujoco + OpenGL): the REAL LLM loop (run_general_pick_place + NeroLLMAgent; only its HTTP call is the
+    stand-in reasoner) on the real stand-in: plan never moves; execute does the task; a stale gripper feed during
+    the clamp is not taken for a hold"""
+
+    @unittest.skipUnless(_gl_ok(), "mujoco + OpenGL")
+    def test_r10_loop(self):
+        import NERO_V410_Household_Scenes as HS
+        import NERO_V489_General_Pick_Place as GP
+        import v413_real_standin as SB
+        sb, sc = SB.egg_cup_scene()
+        sb.io.motion_allowed = True                       # even then: plan mode moves nothing (V4.13 guard)
+        out, ag = SB.run_llm_loop(sb, [("egg_2", "into", "cup_2")], ["egg", "cup"], mode="plan", max_tool_steps=30)
+        self.assertEqual(sb.arm.paths, [])
+        self.assertFalse([c for c in sb.grip.backend.log if c.get("cmd") == "move"])
+        self.assertEqual([t["name"] for t in ag.payloads[0]["tools"]], [t["name"] for t in GP.GENERAL_TOOLS_V1])
+        sb2, sc2 = SB.household("H4")
+        out2, _ag2 = SB.run_llm_loop(sb2, list(sc2.goals), ["apple", "bowl"], mode="execute")
+        sb2.advance(1.5)
+        g = HS.goal_status(sb2.tw.m, sb2.tw.d, sc2, held=HS.held_bodies(sb2.tw.m, sb2.tw.d))
+        self.assertTrue(all(x["ok"] for x in g), g)
+        self.assertEqual(GP.TASK_STATS.get("profile"), "V1")
+        # a stale status feed during the first clamp: "stalled" at the open width, closed by 0 mm -> not held
+        sb3, _sc3 = SB.egg_cup_scene()
+        gr = sb3.grip
+        st0, cl0 = gr.status, gr.clamp
+        frozen = st0()
+        gr.status = lambda: dict(frozen, _t=time.time())
+        try:
+            r = cl0(force=0.6)
+        finally:
+            gr.status = st0
+        self.assertFalse(r["held"], r)
+        self.assertLess(r["closed_by_mm"], 1.0)
 
 
 class _FakeIO:

@@ -6,7 +6,8 @@ height map + AgxGripper + H1 V1) on MuJoCo twins (tests/v413_real_standin.py), d
     python3 tests/v413_standin_eval.py egg egg2 H1 H2 H3 H4 H5 seed:1-10 [--calib 3,0.3] [--miss egg_1] [out.json]
 
 egg / egg2 = egg_1 -> cup_1 / egg_2 -> cup_2 on the real-finger layout; H* / seed:* = the household scenes.
---calib mm,deg = a hand-eye error on T_base_cam; --miss id = the detector never reports that object.
+--calib mm,deg = a hand-eye error on T_base_cam; --miss id = the detector never reports that object;
+--flying p = D435i flying pixels at that share of the depth-edge pixels.
 """
 from __future__ import annotations
 
@@ -32,13 +33,13 @@ def _prompts(labels):
     return sorted({str(l).replace("_", " ") for l in labels})
 
 
-def episode(spec, calib=(0.0, 0.0), miss=(), verbose=False):
+def episode(spec, calib=(0.0, 0.0), miss=(), verbose=False, flying=0.0):
     import numpy as np
     import NERO_V49_Geometry as G49
     import v413_real_standin as SB
     from v49_reasoner import GeometricReasoner
     t0 = time.time()
-    kw = dict(calib_err_mm=calib[0], calib_err_deg=calib[1], miss=miss)
+    kw = dict(calib_err_mm=calib[0], calib_err_deg=calib[1], miss=miss, flying=float(flying))
     if spec in ("egg", "egg2"):
         import NERO_V49_Random_Scenes as RS
         src, tgt = ("egg_1", "cup_1") if spec == "egg" else ("egg_2", "cup_2")
@@ -74,7 +75,7 @@ def episode(spec, calib=(0.0, 0.0), miss=(), verbose=False):
     exc = [o["why"] for o in outs if str(o.get("why", "")).startswith("exception")]
     return {"scene": spec, "status": status, "goals": st, "reasoner": outs, "exceptions": exc, "tool_calls": len(rs.calls),
             "failed_calls": fails, "arm_paths": len(sb.arm.paths), "seconds": round(time.time() - t0, 1),
-            "calib": list(calib), "miss": list(miss)}
+            "calib": list(calib), "miss": list(miss), "flying": float(flying)}
 
 
 def _specs(args):
@@ -89,12 +90,14 @@ def _specs(args):
 
 
 def main(argv):
-    calib, miss, out_path, specs = (0.0, 0.0), [], None, []
+    calib, miss, out_path, specs, flying = (0.0, 0.0), [], None, [], 0.0
     it = iter(argv)
     for a in it:
         if a == "--calib":
             v = next(it).split(",")
             calib = (float(v[0]), float(v[1]))
+        elif a == "--flying":
+            flying = float(next(it))
         elif a == "--miss":
             miss.append(next(it))
         elif a.endswith(".json"):
@@ -104,7 +107,7 @@ def main(argv):
     res = []
     for sp in _specs(specs or ["egg", "H1", "H2"]):
         try:
-            r = episode(sp, calib, miss)
+            r = episode(sp, calib, miss, flying=flying)
         except Exception as e:
             r = {"scene": sp, "status": "error", "error": repr(e), "trace": traceback.format_exc()[-800:]}
         res.append(r)

@@ -138,7 +138,7 @@ class MaskDetector:
 
 class StandIn:
     def __init__(self, twin, depth_k=0.0025, frames=5, calib_err_mm=0.0, calib_err_deg=0.0, seed=0, miss=(),
-                 size=(848, 480), time_scale=1.0, log=None, cfg=None):
+                 size=(848, 480), time_scale=1.0, log=None, cfg=None, flying=0.0, holes=None):
         import mujoco
         import NERO_V308_Camera_Perception as P8
         import NERO_V362_Cup_Skills as CK
@@ -146,6 +146,7 @@ class StandIn:
         import NERO_V48_Gripper as GG
         self.mj, self.tw, self.CK, self.RT = mujoco, twin, CK, RT
         self.rng = np.random.default_rng(seed)
+        self.flying, self.holes, self._hole_pat = float(flying), dict(holes or {}), {}
         self.table_z, self.time_scale = 0.0, float(time_scale)
         self.mode, self.goal_gap, self.force_n, self.q_hold, self.hold_gap = "open", 60.0, 10.0, 0.0, 0.0
         self.logs = []
@@ -308,8 +309,32 @@ class StandIn:
             if m.any():
                 masks[oid] = masks.get(oid, np.zeros(ids.shape, bool)) | m
         self.last_seg = masks
-        depths = [P8._depth_postprocess(raw, self.cam_cfg, self.rng) for _ in range(self.frames)]
+        depths = [self._defects(P8._depth_postprocess(raw, self.cam_cfg, self.rng), masks) for _ in range(self.frames)]
         return rgb, depths
+
+    def _defects(self, d, masks):
+        """V4.13 real D435i defects: flying pixels at depth edges (a random mix of the two sides, 2 px wide) and
+        holes on dark / shiny objects (a fixed pattern on their mask)"""
+        d = np.asarray(d, np.float32).copy()
+        if self.flying:
+            import cv2
+            dz = np.zeros_like(d)
+            dz[:, 1:] = np.maximum(dz[:, 1:], np.abs(np.diff(d, axis=1)))
+            dz[1:, :] = np.maximum(dz[1:, :], np.abs(np.diff(d, axis=0)))
+            edge = cv2.dilate((dz > 0.02).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            lo = cv2.erode(d, np.ones((5, 5), np.uint8))
+            hi = cv2.dilate(d, np.ones((5, 5), np.uint8))
+            mix = self.rng.random(d.shape).astype(np.float32)
+            pick = edge & (self.rng.random(d.shape) < self.flying)
+            d[pick] = (lo + (hi - lo) * mix)[pick]
+        for oid, frac in self.holes.items():
+            m = masks.get(oid)
+            if m is None:
+                continue
+            if oid not in self._hole_pat:
+                self._hole_pat[oid] = np.random.default_rng(7).random(d.shape) < float(frac)
+            d[m & self._hole_pat[oid]] = 0.0
+        return d
 
     def camera(self):
         rgb, depths = self.render()
@@ -353,3 +378,95 @@ def egg_cup_scene(layout=None, source="egg_1", target="cup_1", **kw):
     sc.world_xml = "\n    ".join(o.xml for o in objs)
     sc.hold_names = [f"obj_{o.oid}" for o in objs if o.graspable]
     return StandIn(RS.make_twin(sc), **kw), sc
+
+
+# ------------------------------------------------------------------ the real LLM loop with the stand-in reasoner
+class _ProxySkills:
+    """what the stand-in reasoner sees: run_tool goes through the REAL run_general_pick_place loop"""
+
+    def __init__(self, llm):
+        self.llm = llm
+
+    def run_tool(self, name, args=None):
+        import queue
+        self.llm.q_out.put(("call", name, dict(args or {})))
+        try:
+            return self.llm.q_in.get(timeout=900)
+        except queue.Empty:
+            raise RuntimeError("stand-in LLM: no tool result")
+
+    @property
+    def held(self):                     # plan / hover: a dry-run grasp counts as held so the reasoner plans the place
+        return getattr(self.llm.io.skills, "held", None) or self.llm.dry_held
+
+    @property
+    def io(self):
+        return self.llm.io
+
+
+def make_reasoner_llm(io, goals, prompts, log=None):
+    """the REAL NeroLLMAgent with only its HTTP call replaced: each 'response' is the next tool call of the stand-in
+    reasoner (tests/v49_reasoner.py), driven by the tool results the real loop sends back"""
+    import json as _json
+    import queue
+    import threading
+    import NERO_V2_7_1_Agent as AG
+    from v49_reasoner import GeometricReasoner
+
+    class ReasonerLLM(AG.NeroLLMAgent):
+        def __init__(self):
+            super().__init__(emit=log or (lambda *_: None), tool_runner=None)
+            self.provider = "openai"
+            self.io, self.q_in, self.q_out = io, queue.Queue(), queue.Queue()
+            self.thread, self.n, self.payloads, self.outs = None, 0, [], []
+            self.dry_held, self.last_call = None, None
+
+        def _worker(self):
+            try:
+                rs = GeometricReasoner(_ProxySkills(self), log=lambda *_: None, prompts=prompts)
+                for s, rel, t in goals:
+                    self.outs.append(rs.run(s, t, "on" if rel in ("on", "onto") else "into"))
+                self.q_out.put(("done", _json.dumps([{k: v for k, v in o.items() if k != "relations"}
+                                                    for o in self.outs], default=str)))
+            except Exception as exc:
+                self.q_out.put(("done", f"reasoner stopped: {exc!r}"))
+
+        def _post_responses_once(self, payload, api_key, timeout_s=180.0):
+            self.payloads.append(payload)
+            inp = payload.get("input")
+            if isinstance(inp, list):
+                for o in inp:
+                    if o.get("type") == "function_call_output":
+                        res = _json.loads(o["output"])
+                        if res.get("dry_run") and self.last_call == "execute_grasp_chunk":
+                            gp = getattr(self.io.skills, "grasp_plan", None) or {}
+                            self.dry_held = gp.get("object_id")
+                        elif res.get("dry_run") and self.last_call == "execute_place_chunk":
+                            self.dry_held = None
+                        self.q_in.put(res)
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._worker, daemon=True)
+                self.thread.start()
+            kind, *rest = self.q_out.get(timeout=900)
+            self.n += 1
+            if kind == "call":
+                name, args = rest
+                self.last_call = name
+                return {"id": f"resp_{self.n}", "usage": {"input_tokens": 1000, "output_tokens": 50},
+                        "output": [{"type": "function_call", "name": name, "arguments": _json.dumps(args),
+                                    "call_id": f"call_{self.n}"}]}
+            return {"id": f"resp_{self.n}", "usage": {"input_tokens": 1000, "output_tokens": 50},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": rest[0]}]}]}
+
+    return ReasonerLLM()
+
+
+def run_llm_loop(sb, goals, prompts, mode="execute", max_tool_steps=60, log=None):
+    """the real general pick & place LLM loop (GP.run_general_pick_place, H1 V1) on the stand-in"""
+    import NERO_V489_General_Pick_Place as GP
+    agent = make_reasoner_llm(sb.io, goals, prompts, log=log)
+    out = GP.run_general_pick_place(sb.io, "stand-in task", mode=mode, agent=agent,
+                                    llm_cfg={"model": "gpt-5.6-luna", "api_key": "stand-in-key",
+                                             "reasoning_effort": "low", "max_tool_steps": max_tool_steps},
+                                    profile="V1")
+    return out, agent

@@ -778,10 +778,12 @@ class RealIO:
         if self._agx():                                                # V4.8
             gap = st["gap_mm"] if st else None
             lc = getattr(self.grip, "last_clamp", None) or {}
-            # V4.13: still holding = held at the clamp and the fingers have not closed further since (an object that
-            # slips out lets the position-controlled fingers close on toward 0)
-            still = bool(held and gap is not None and lc.get("gap_mm") is not None
-                         and float(lc["gap_mm"]) - float(gap) <= 3.0)
+            # V4.13: still holding = held at the clamp and the fingers have not closed toward 0 since (an object
+            # that slips out lets the position-controlled fingers close on to ~0; a soft object - a paper cup - may
+            # be squeezed a few mm more under the held force without being lost)
+            cg = lc.get("gap_mm")
+            lost_below = None if cg is None else max(1.5, min(0.5 * float(cg), float(cg) - 3.0))
+            still = bool(held and gap is not None and lost_below is not None and float(gap) >= lost_below)
             return {"opening_mm": gap, "gap_mm": gap, "hold_active": still, "held": still,
                     "contact_left": still, "contact_right": still, "force_mode": held,
                     "gap_at_clamp_mm": lc.get("gap_mm"), "connected": st is not None}
@@ -1240,13 +1242,15 @@ class RealIO:
             )
             dets.append(it)
             cups_compat.append(it)
-        self._gp_ids = {it["det_id"]: {"slug": e["slug"], "xy": it["center_xyz_m"][:2]} for it, e in zip(dets, ents)}
+        named = list(zip(dets, ents))
         hm, rel, hm_stats = None, None, None
         try:                                              # V4.13 REAL HEIGHT MAP (NERO_V413_Real_HeightMap)
             hm, rel, hm_stats = self._general_heightmap(cam, depths, dets, [e["mask"] for e in ents], zt)
         except Exception as exc:
             hm_stats = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
             self.emit(f"[WARN] [V4.13 REAL HEIGHT MAP] 高度图失败，退回检测框（实心盒）：{hm_stats['error']}")
+        # the id memory keeps the measured centres (after the height map), named objects only
+        self._gp_ids = {it["det_id"]: {"slug": e["slug"], "xy": it["center_xyz_m"][:2]} for it, e in named}
         out = {
             "ok": True, "scene": "general_pick_place", "table_z_m": round(zt, 4),
             "fence_z_table_m": (None if zt_in is None else round(float(zt_in), 4)),
@@ -1297,8 +1301,12 @@ class RealIO:
         descs, painted = [], []
         for d in dets:
             g = G49.describe(hm, d["det_id"], zt, side)
-            if g is None:                                  # seen by YOLOE, too few depth cells: its box as a block
-                RHM.paint_box(hm, d["det_id"], d["center_xyz_m"][:2], d.get("size_mm"), d.get("yaw_deg"), d["top_z_m"])
+            cov = RHM.depth_coverage(hm, d["det_id"], d.get("size_mm"))
+            if g is None or (cov is not None and cov < RHM.MIN_DEPTH_COVERAGE):
+                # seen by YOLOE, too few depth cells (holes on dark / shiny / transparent objects): the detection box
+                # is added as a solid block, so the object is not taken for smaller than it is
+                top = max(float(d["top_z_m"]), float(g["top_z_m"]) if g else -1.0)
+                RHM.paint_box(hm, d["det_id"], d["center_xyz_m"][:2], d.get("size_mm"), d.get("yaw_deg"), top)
                 painted.append(d["det_id"])
                 g = G49.describe(hm, d["det_id"], zt, None)
             if g is not None:
@@ -1314,13 +1322,17 @@ class RealIO:
         for d, g in descs:
             g["label"] = d["kind"]
             g["measurement"] = ("fixed D435i depth: unseen sides not measured, bottom not measured (table or the floor "
-                                "of the opening it is in)" + ("; too few depth points: the detection box is used"
+                                "of the opening it is in)" + ("; too few depth points (holes in the depth image): the "
+                                                              "detection box is added as a solid block"
                                                               if d["det_id"] in painted else ""))
             for k in ("center_xyz_m", "top_z_m", "bottom_z_m", "height_mm", "axis_a_yaw_deg", "size_mm", "size_axes",
                       "top_surface_segments_mm", "open_cavity", "side_profile", "_outline_ab", "_footprint_fill",
                       "measurement"):
                 if k in g:
                     d[k] = g[k]
+            if d["det_id"] in painted:                     # a fact the LLM gets (the compact description keeps it)
+                d["depth_incomplete"] = ("few depth points on this object (dark / shiny / transparent?): its "
+                                         "footprint includes the detection box as a solid block")
             d["yaw_deg"] = g.get("axis_a_yaw_deg", d.get("yaw_deg"))
             c = d["center_xyz_m"]
             d["center_base"], d["rim_xyz_m"] = c, [c[0], c[1], d["top_z_m"]]
@@ -1329,13 +1341,17 @@ class RealIO:
             g["det_id"], g["kind"] = g["object_id"], "unidentified"
             dets.append(g)
         stats["box_fallback"] = painted
+        if stats.get("masks_wrong_size"):
+            self.emit(f"[WARN] [V4.13 REAL HEIGHT MAP] 掩膜和深度图尺寸不一致（{', '.join(stats['masks_wrong_size'])}）："
+                      "这些物体只能用检测框，深度图和彩色图要对齐")
         tp = stats.get("table_plane") or {}
         if tp and float(tp.get("tilt_deg") or 0.0) > 0.5:
             self.emit(f"[WARN] [V4.13 REAL HEIGHT MAP] 相机看到的桌面相对机械臂基座倾斜 {tp['tilt_deg']:.2f}°"
                       f"（中心偏 {tp.get('offset_mm_at_center')} mm）：手眼标定或桌面 z 可能有偏差，高度已按局部桌面计算")
         rel = G49.relations([g for _d, g in descs] + unid)
         self.emit(f"[INFO] [V4.13 REAL HEIGHT MAP] 桌面倾斜 {tp.get('tilt_deg', '-')}°，{stats['points']} 点，去掉机械臂 {stats['robot_points_removed']}，"
-                  f"看不到的格子 {stats['cells_unseen']}，未识别障碍 {len(unid)}"
+                  f"看不到的格子 {stats['cells_unseen']}，未识别障碍 {len(unid)}，飞点去掉 {stats.get('flying_pixels_removed', 0)} 像素"
+                  f" / 边缘碎片 {stats.get('edge_specks_dropped', 0)} 片"
                   + (f"，用检测框代替：{', '.join(painted)}" if painted else ""))
         return hm, rel, stats
 
@@ -4998,6 +5014,10 @@ class RealCupTaskTabUI:
         except ValueError as exc:
             self._log(f"[FAIL] [V3.65 REAL] {exc}")
             return
+        sc_now = self.v_task_scene.get() if hasattr(self, "v_task_scene") else ""
+        if sc_now == "general_pick_place" and steps < 40:                # V4.13 (stand-in: egg -> cup took ~50 calls)
+            self._log(f"[INFO] [V4.13 H1 V1] 工具步数上限现在是 {steps}：原装手指粗，放进杯子 / 碗常要多试几组放置参数，"
+                      "替身测试里鸡蛋 → 杯子用了约 50 次工具调用；步数用完任务会停止。需要的话把「步数」调到 60")
         mult = float(str(self.v_speed.get() or "1X").rstrip("Xx") or 1)      # V3.69 SPEED MULTIPLIER
         mc, speed_desc = apply_speed(mc, mult)
         record_video = bool(self.v_video.get())

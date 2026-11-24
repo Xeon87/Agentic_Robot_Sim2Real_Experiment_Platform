@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-VERSION = "V4.13"
+VERSION = "V4.13.1"
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")      # same list as the console / SimAgent panels
 MARKER = "V4.11 SIM DOE"
 MARKER_V4111 = "V4.11.1 DOE MODEL PICKER + FONT-SIZED ROWS"
@@ -268,12 +268,20 @@ def _md_table(rows, title):
     return "\n".join(lines) + "\n"
 
 
+def h1_profiles(runs) -> str:
+    """V4.13: which H1 profile the runs used (the harness writes it into its task stats; V1 is the default since
+    V4.13, NERO_H1_PROFILE=V2 in the simulation's environment selects V2)"""
+    ps = sorted({str((r.get("stats") or {}).get("profile")) for r in runs if (r.get("stats") or {}).get("profile")})
+    return " / ".join(ps) if ps else "未记录（V4.13 之前的运行）"
+
+
 def report_md(plan, runs) -> str:
     done = [r for r in runs if r.get("status") not in ("pending", "running", "skipped")]
     rows = plan.get("rows") or []
     models = plan.get("models") or []
     head = [f"# NERO Sim DOE 报告（{plan.get('name') or ''}）", "",
             f"- 版本 {VERSION}；开始 {plan.get('started') or '-'}；结束 {plan.get('ended') or '-'}",
+            f"- H1 harness 版本（V4.13）：{h1_profiles(done)}",
             f"- 计划：{len(rows)} 个任务 × {len(models)} 组 LLM 设置 × {plan.get('replicates')} 次 = {len(runs)} 次运行；"
             f"已完成 {len(done)}",
             "- 成功 = 仿真真值检查全部目标达成（不看 LLM 自己的说法）；成功率只算可判定的运行（成功 / 部分 / 失败），"
