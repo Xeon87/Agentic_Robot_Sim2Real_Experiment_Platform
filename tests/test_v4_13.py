@@ -293,7 +293,7 @@ class V413(unittest.TestCase):
         for k in ('"fingers_stopped"', '"closed_by_mm"', '"held": held', "contact_note"):
             self.assertIn(k, src)
         st = inspect.getsource(RT.RealIO.gripper_state)
-        self.assertIn('max(1.5, min(0.5 * float(cg), float(cg) - 3.0))', st)
+        self.assertIn('max(0.6, min(0.5 * float(cg), float(cg) - 3.0))', st)   # V4.13.2 thin-wall hold (was 1.5)
         import NERO_V489_General_Pick_Place as GP
         loop = inspect.getsource(GP.run_general_pick_place)
         self.assertIn('(mode == "plan" and name == "verify_and_park_chunk")', loop)   # plan mode never moves
@@ -303,13 +303,13 @@ class V413(unittest.TestCase):
         import NERO_V411_Sim_DOE as D
         import NERO_V489_General_Pick_Place as GP
         for v in (C.VERSION, D.VERSION, GP.VERSION):
-            self.assertIn(v, ("V4.13", "V4.13.1"))
+            self.assertIn(v, ("V4.13", "V4.13.1", "V4.13.2"))
         with open(os.path.join(HERE, "VERSION")) as f:
-            self.assertIn(f.read().strip(), ("V4.13", "V4.13.1"))
+            self.assertIn(f.read().strip(), ("V4.13", "V4.13.1", "V4.13.2"))
         self.assertIn("FLYING PIXELS", GP.MARKER_V4131)
         self.assertIn("SIM2REAL", GP.MARKER_V413)
         import NERO_V413_Real_HeightMap as RHM
-        self.assertIn(RHM.VERSION, ("V4.13", "V4.13.1"))
+        self.assertIn(RHM.VERSION, ("V4.13", "V4.13.1", "V4.13.2"))
 
     def test_r7_real_page(self):
         import NERO_V365_Real_Cup_Task as RT

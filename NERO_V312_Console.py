@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-VERSION = "V4.13.1"
+VERSION = "V4.13.2"
 # V3.12 baseline: VERSION = "V3.12"
 # V3.59 SKILL STRATEGY KNOBS TAB + SKILL CARD + MULTI-POINT HOVER DRY-RUN
 # V3.60 SIM ENV INJECTION OF THE APPLIED SKILL + SKILL TAB SYNC BETWEEN CONSOLE AND SIM GUI
@@ -794,6 +794,12 @@ def run_console(initial_tab="sim"):
         root.clipboard_clear()
         root.clipboard_append(txt.get("1.0", "end-1c"))
 
+    def clear_text(txt):                            # V4.13.2 CLEAR LOG (the logs/ files keep everything)
+        st = str(txt.cget("state"))
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+        txt.configure(state=st)
+
     # ------------------------------------------------------------- 仿真 tab
     sim_tab = ttk.Frame(nb, padding=10)
     nb.add(sim_tab, text="仿真 (MuJoCo)")
@@ -818,6 +824,8 @@ def run_console(initial_tab="sim"):
     btn_sim_stop.pack(side="left", padx=6)
     btn_sim_reset.pack(side="left", padx=6)
     btn_sim_copy.pack(side="left", padx=6)
+    btn_sim_clear = ttk.Button(sim_bar, text="Clear Log", command=lambda: clear_text(sim_log))   # V4.13.2 CLEAR LOG
+    btn_sim_clear.pack(side="left")
     sim_status = tk.StringVar(value="未运行")
     ttk.Label(sim_bar, textvariable=sim_status, font=("TkDefaultFont", 10, "bold")).pack(side="left", padx=16)
     ttk.Label(sim_tab, text="仿真 GUI（Agent / Skill Test 等）在后端启动后作为单独窗口打开；关闭那个窗口或点"
@@ -1097,7 +1105,9 @@ def run_console(initial_tab="sim"):
     real_log = make_log(real_tab)
     real_log.configure(height=12)
     ttk.Button(ob, text="Copy Log", command=lambda: copy_text(real_log)).pack(side="right")
+    ttk.Button(ob, text="Clear Log", command=lambda: clear_text(real_log)).pack(side="right", padx=(0, 4))  # V4.13.2
     ttk.Button(real_wf_bar, text="Copy Log", command=lambda: copy_text(real_log)).pack(side="right")
+    ttk.Button(real_wf_bar, text="Clear Log", command=lambda: clear_text(real_log)).pack(side="right", padx=(0, 4))
 
     # ---- controller
     ask_q = queue.Queue()      # V3.14: worker threads never touch Tk; real_poll (main thread) shows the dialogs
@@ -1174,6 +1184,7 @@ def run_console(initial_tab="sim"):
     cam_log = make_log(cam_page)
     cam_log.configure(height=8)
     ttk.Button(cam_bar, text="Copy Log", command=lambda: copy_text(cam_log)).pack(side="right")
+    ttk.Button(cam_bar, text="Clear Log", command=lambda: clear_text(cam_log)).pack(side="right", padx=(0, 4))  # V4.13.2
 
     cam_q = queue.Queue()
 

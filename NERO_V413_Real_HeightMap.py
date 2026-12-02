@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "V4.13.1"
+VERSION = "V4.13.2"
 MARKER = "V4.13 REAL HEIGHT MAP"
 RES_M = 0.003
 STRIDE_PX = 2
@@ -40,6 +40,14 @@ MASK_DILATE_PX = -1             # V4.13 check: only the mask inside (1 px in) - 
 ROBOT_LINK_RADIUS_M = 0.075
 ROBOT_BOX_MARGIN_M = 0.020
 DEFAULT_BOUNDS = (-0.80, -0.10, -0.45, 0.45)
+# V4.13.2 CLUTTER + PHANTOMS (user real runs 2026-12-02 11:2x / 11:39): 11 unidentified obstacles, 3 of them at the
+# robot base, and a 423 mm "obstacle" 58 mm from the cup = arm points just outside the robot mask (hand-eye tilt
+# 1.3 deg moves the arm's projection beyond the 20 mm margin).  Unmasked points only (named objects are kept):
+BASE_EXCLUDE_M = 0.15          # within this distance of the base axis: the robot's own base / cables
+LEAK_MARGIN_M = 0.03           # unmasked points this close outside the robot mask = arm points (plus the calibration
+LEAK_MARGIN_MAX_M = 0.07       # error estimate, capped here)
+LEAK_TALL_H_M = 0.30           # unmasked points higher than this above the table near the arm (<= 0.12 m outside the
+LEAK_TALL_R_M = 0.12           # mask) are arm points too: nothing on this table reaches that high next to the arm
 
 
 def bounds_with_fence(fence_poly, base=DEFAULT_BOUNDS, limit=1.0):
@@ -141,6 +149,22 @@ def label_image(masks: Sequence[np.ndarray], shape, dilate_px=None):
     return L
 
 
+def in_polygon(xy, poly):
+    """vectorised even-odd point-in-polygon test (the safety fence polygon, base_link x-y) -> bool array"""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    Pp = np.asarray(poly, float).reshape(-1, 2)
+    inside = np.zeros(len(xy), bool)
+    x, y = xy[:, 0], xy[:, 1]
+    for i in range(len(Pp)):
+        x1, y1 = Pp[i]
+        x2, y2 = Pp[(i + 1) % len(Pp)]
+        cross = (y1 > y) != (y2 > y)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xi = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+        inside ^= cross & (xi > x)
+    return inside
+
+
 def robot_keep_mask(P, joint_origins: Sequence[np.ndarray], boxes=(), link_r=ROBOT_LINK_RADIUS_M,
                     box_margin=ROBOT_BOX_MARGIN_M):
     """True = keep (not the robot): capsules along the arm (consecutive joint origins) + inflated gripper boxes
@@ -239,8 +263,11 @@ def _shadow_bound_loop(H, own, known, x0, y0, res, cam, table_z):
 
 
 def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str], table_z: float,
-          bounds=DEFAULT_BOUNDS, res=RES_M, stride=STRIDE_PX, joint_origins=(), robot_boxes=(), shadows=True):
-    """-> (G49.HeightMap with .known / .Hu / .noisy, {name: world points (N, 3)}, stats)"""
+          bounds=DEFAULT_BOUNDS, res=RES_M, stride=STRIDE_PX, joint_origins=(), robot_boxes=(), shadows=True,
+          fence_poly=None, base_exclude_m=BASE_EXCLUDE_M, leak_margin_m=None):
+    """-> (G49.HeightMap with .known / .Hu / .noisy, {name: world points (N, 3)}, stats)
+    V4.13.2: unmasked high points outside the fence polygon, near the base or just outside the robot mask (arm
+    points the hand-eye error moved out of it) are not obstacles; leak_margin_m None = from the fitted table tilt"""
     import NERO_V49_Geometry as G49
     names = [str(n) for n in names]
     depth, n_flying = remove_flying_pixels(depth, K)
@@ -255,6 +282,38 @@ def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str
         a_, b_, c_ = plane["abc"]
         P = P.copy()
         P[:, 2] = P[:, 2] - (a_ * P[:, 0] + b_ * P[:, 1] + c_) + float(table_z)
+    # V4.13.2 NOT OBSTACLES (unmasked points only): outside the fence, at the base, arm points just outside the mask
+    # only points high enough to become obstacles (table points stay: they mark cells as seen)
+    unm = (lab < 0) & (P[:, 2] - float(table_z) > FREE_MIN_H_M)
+    drop = np.zeros(n_all, bool)
+    n_fence = n_base = n_leak = 0
+    if fence_poly is not None:
+        try:
+            Pf = np.asarray(fence_poly, float).reshape(-1, 2)
+            if len(Pf) >= 3:
+                out_f = unm & ~in_polygon(P[:, :2], Pf)
+                n_fence = int((out_f & keep).sum())
+                drop |= out_f
+        except Exception:
+            pass
+    if base_exclude_m:
+        nb_ = unm & (np.hypot(P[:, 0], P[:, 1]) < float(base_exclude_m))
+        n_base = int((nb_ & keep & ~drop).sum())
+        drop |= nb_
+    if len(joint_origins) or len(robot_boxes):
+        if leak_margin_m is None:
+            # the calibration error at the arm: table tilt over ~0.8 m camera range, plus the base margin
+            tilt = float((plane or {}).get("tilt_deg") or 0.0)
+            leak_margin_m = LEAK_MARGIN_M + min(LEAK_MARGIN_MAX_M - LEAK_MARGIN_M, 0.8 * math.tan(math.radians(tilt)))
+        lm = float(leak_margin_m)
+        near = ~robot_keep_mask(P, joint_origins, robot_boxes, link_r=ROBOT_LINK_RADIUS_M + lm,
+                                box_margin=ROBOT_BOX_MARGIN_M + lm)
+        tall = ~robot_keep_mask(P, joint_origins, robot_boxes, link_r=ROBOT_LINK_RADIUS_M + LEAK_TALL_R_M,
+                                box_margin=ROBOT_BOX_MARGIN_M + LEAK_TALL_R_M) & (P[:, 2] - float(table_z) > LEAK_TALL_H_M)
+        lk = unm & keep & (near | tall) & ~drop
+        n_leak = int(lk.sum())
+        drop |= lk
+    keep = keep & ~drop
     x0, x1, y0, y1 = bounds
     nx, ny = int(math.ceil((x1 - x0) / res)), int(math.ceil((y1 - y0) / res))
     ix = np.floor((P[:, 0] - x0) / res).astype(int)
@@ -322,6 +381,8 @@ def build(depth, K, T_base_cam, masks: Sequence[np.ndarray], names: Sequence[str
              "points": n_all, "robot_points_removed": n_robot, "cells_seen": int(known.sum()),
              "cells_unseen": int((~known).sum()), "unidentified": names_all[len(names):],
              "edge_specks_dropped": n_edge, "flying_pixels_removed": n_flying, "rim_cells_joined": n_rim,
+             "outside_fence_points": n_fence, "near_base_points": n_base, "robot_leak_points": n_leak,
+             "robot_leak_margin_mm": None if leak_margin_m is None else round(float(leak_margin_m) * 1000.0, 1),
              "masks_wrong_size": [names[k] for k, m in enumerate(masks)
                                   if np.asarray(m).shape[:2] != np.asarray(depth).shape[:2]]}
     return hm, pts, stats
@@ -419,6 +480,49 @@ def paint_box(hm, name, center_xy, size_mm, yaw_deg, top_z):
     return int(m.sum())
 
 
+# V4.13.2 FOOTPRINT CLIP: a measured footprint much larger than the detection (or its centre far off) took cells of
+# something next to it (the user's 11:39 run: cup wall pixels / arm points joined the cup) -> cells beyond the
+# detection's reach become a separate unidentified obstacle
+CLIP_SIZE_RATIO = 1.3
+CLIP_MARGIN_M = 0.008
+
+
+def footprint_suspect(g, det_center_xy, det_size_mm):
+    """-> text why the measured footprint does not fit the detection, or None"""
+    try:
+        ds = max(float(v) for v in (det_size_mm or [])[:2]) / 1000.0
+    except Exception:
+        return None
+    if ds <= 0.005:
+        return None
+    gs = max(float(v) for v in g.get("size_mm") or [0, 0]) / 1000.0
+    off = float(np.linalg.norm(np.asarray(g["center_xyz_m"][:2], float) - np.asarray(det_center_xy[:2], float)))
+    why = []
+    if gs > CLIP_SIZE_RATIO * ds + CLIP_MARGIN_M:
+        why.append(f"measured size {gs * 1000:.0f} mm > {CLIP_SIZE_RATIO:g} x detection {ds * 1000:.0f} mm")
+    if off > 0.3 * ds + CLIP_MARGIN_M:
+        why.append(f"measured centre {off * 1000:.0f} mm from the detection centre")
+    return "; ".join(why) or None
+
+
+def clip_footprint(hm, name, center_xy, det_size_mm, new_name):
+    """cells of `name` farther than half the detection size (+ margin) from the detection centre -> `new_name`
+    (appended to hm.names).  -> number of cells moved"""
+    k = hm.index_of(name)
+    if k < 0:
+        return 0
+    r = max(float(v) for v in (det_size_mm or [40.0, 40.0])[:2]) / 2000.0 * 1.15 + CLIP_MARGIN_M
+    iy, ix = np.nonzero(hm.owner == k)
+    X, Y = hm.x0 + (ix + 0.5) * hm.res, hm.y0 + (iy + 0.5) * hm.res
+    far = np.hypot(X - float(center_xy[0]), Y - float(center_xy[1])) > r
+    if not far.any() or far.all():
+        return 0
+    if new_name not in hm.names:
+        hm.names.append(new_name)
+    hm.owner[iy[far], ix[far]] = hm.names.index(new_name)
+    return int(far.sum())
+
+
 def match_ids(new: List[Dict[str, Any]], prev: Dict[str, Dict[str, Any]]) -> Dict[int, str]:
     """V4.13 STABLE IDS: index in `new` -> object id.  Same label: nearest previous object first (greedy, any
     distance - a placed object keeps its id); new objects get the next free number of their label.
@@ -458,3 +562,62 @@ def joint_origins(fast, q) -> List[np.ndarray]:
             M[:3, :3] = fast._rot(ax, q[k])
             T = T @ M
     return out                                       # the gripper itself: its boxes (robot_boxes), not a capsule
+
+
+def render_topview(hm, path, fence_poly=None, title="", scale=3):
+    """V4.13.2 TOP VIEW per look: the height map seen from above (brightness = height, a colour per object, ids at
+    the centres, unidentified obstacles red, the fence polygon) -> path; for the task record"""
+    cv2 = _cv2()
+    H = np.asarray(hm.H, float) - float(hm.table_z)
+    own = np.asarray(hm.owner, int)
+    ny, nx = H.shape
+    v = np.clip(H / 0.25, 0.0, 1.0)
+    img = np.zeros((ny, nx, 3), np.float32)
+    img[:] = 0.15
+    known = getattr(hm, "known", None)
+    if known is not None:
+        img[np.asarray(known, bool)] = 0.30
+    rng = np.random.default_rng(7)
+    cols = {}
+    for k, n in enumerate(hm.names):
+        cols[k] = (np.array([0.2, 0.2, 1.0]) if str(n).startswith("unidentified")
+                   else rng.uniform(0.35, 1.0, 3))
+        m = own == k
+        img[m] = (0.35 + 0.65 * v[m])[:, None] * cols[k][None, :]
+    img = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+    # robot at the top: image rows = x index flipped (x largest = the base side at the top), columns = y
+    img = np.ascontiguousarray(img.transpose(1, 0, 2)[::-1])
+    img = cv2.resize(img, (ny * scale, nx * scale), interpolation=cv2.INTER_NEAREST)
+
+    def px(x, y):
+        return int((y - hm.y0) / hm.res * scale), int((x - hm.x0) / hm.res * scale)
+
+    nrow = img.shape[0]
+
+    def pr(x, y):                                   # final image pixel (col, row): base (x = 0) at the top
+        c, r = px(x, y)
+        return c, nrow - 1 - r
+    if fence_poly is not None:
+        try:
+            Pf = np.asarray(fence_poly, float).reshape(-1, 2)
+            cv2.polylines(img, [np.array([pr(x, y) for x, y in Pf], np.int32).reshape(-1, 1, 2)], True,
+                          (0, 200, 255), 1)
+        except Exception:
+            pass
+    cv2.circle(img, pr(0.0, 0.0), int(BASE_EXCLUDE_M / hm.res * scale), (200, 200, 200), 1)
+    for k, n in enumerate(hm.names):
+        iy, ix = np.nonzero(own == k)
+        if not len(iy):
+            continue
+        cx = hm.x0 + (ix.mean() + 0.5) * hm.res
+        cy = hm.y0 + (iy.mean() + 0.5) * hm.res
+        hmax = float(H[iy, ix].max()) * 1000.0
+        c, r = pr(cx, cy)
+        cv2.putText(img, f"{n} {hmax:.0f}mm", (c - 30, r), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+    if title:
+        bar = np.zeros((22, img.shape[1], 3), np.uint8)
+        cv2.putText(bar, str(title).encode("ascii", "replace").decode()[:90], (4, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1)
+        img = np.vstack([bar, img])
+    cv2.imwrite(path, img)
+    return path

@@ -50,7 +50,8 @@ AGX = {
     "base_offset_mm": 6.0,         # gripper_base above the flange
     "finger_origin_mm": 138.0,     # finger slides above gripper_base = the fingertips
     "tcp_l7_x_mm": 155.3,          # the URDF tool frame the planners use (pad centre, 20 mm inside the tips)
-    "held_min_gap_mm": 1.5,        # stopped with at least this gap = something between the fingers
+    "held_min_gap_mm": 1.0,        # stopped with at least this gap = something between the fingers (V4.13.2: 1.5 ->
+                                   # 1.0: a 2 mm cup wall pinched at 15 N read 1.79 mm; closed on nothing reads ~0.15)
     "held_min_travel_mm": 1.0,     # V4.13: ... and the fingers closed at least this far during the clamp
     "speed_mm_s": 80.0,            # for timeouts only (the SDK has no speed parameter)
     "can_ids": (0x51A, 0x52A),     # ID 10 (NERO); 0x517 / 0x518 = old ID 7: not usable

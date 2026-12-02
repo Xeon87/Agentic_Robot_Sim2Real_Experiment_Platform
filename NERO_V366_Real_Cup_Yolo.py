@@ -388,6 +388,24 @@ def cup_from_mask(mask, depth, K, T, z0, g, ndz_m, robot_boxes=None, fence_poly=
 
 
 # ================================================================================ main entry
+# V4.13.2 CUP NAME FILTER (user real run 2026-12-02: eggs in the carton were taken for cups): a detection whose
+# class name is known and is not cup-like is an obstacle ("not_cup"), never a cup the task may grasp
+CUP_WORDS = ("cup", "mug", "tumbler", "beaker", "杯")
+
+
+def is_cup_name(name, prompts=None):
+    """True when the YOLOE class name may be a cup (unknown / empty name -> True: old behaviour)"""
+    if not name:
+        return True
+    n = str(name).strip().lower()
+    if any(w in n for w in CUP_WORDS):
+        return True
+    p0 = str((list(prompts or []) or [""])[0]).strip().lower()     # the user's own cup query (e.g. "glass")
+    if p0 and p0 not in ("*", "all", "any") and p0 == n:
+        return True
+    return False
+
+
 def perceive_cups_yolo(cam, robot_boxes=None, cup=None, nested_dz=None, hull_boxes=None, classify_by_height=False):
     """cam = {"rgb", "depths": [depth frames (m)], "K", "T_base_cam", "z_table", "fence_poly", "calib_note",
     "yolo": yolo_cfg_from_tab(...)} -> {"cups": [...], "dets": [...], "table_z_m", "diag", "yolo": text}"""
@@ -466,7 +484,10 @@ def perceive_cups_yolo(cam, robot_boxes=None, cup=None, nested_dz=None, hull_box
         if r.get("reasons") and r["status"] != "rejected":
             e["warnings"] = list(e.get("warnings") or []) + list(r["reasons"])
         dets.append(e)
-        if c.get("base_xyz_m"):
+        if not is_cup_name(e.get("name"), ycfg.get("prompts")) and e.get("kind") not in ("rejected",):
+            e["kind"] = "not_cup"
+            e["reason"] = f"YOLOE 类别「{e.get('name')}」不是杯子（当作障碍物）"
+        if c.get("base_xyz_m") and e.get("kind") != "not_cup":
             cups.append(e)
     cups.sort(key=lambda d_: d_["base_xyz_m"][1])
     for i, e in enumerate(dets):

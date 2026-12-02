@@ -67,6 +67,15 @@ ALIGN_MAX_TCP_DEV_M = 0.05     # the joint-space rotation may move the TCP at mo
 TIP_BEYOND_GRASP_M = 0.010     # SO-101 pad: fingertip 10 mm beyond the grasp-frame origin along the approach
 PRE_CONTACT_MOVE_MM = 6.0      # V3.67 TWO-STAGE DESCENT: cup estimate moved more than this -> abort before contact
 LENIENT_ABORT_MM = 30.0        # V3.68 LENIENT REAL PICK: only a cup clearly pushed away (fresh view) stops the pick
+# V4.13.2 CUP TRACKING GATE (user real run 2026-12-02 11:27): with the source cup hidden by the gripper, its name
+# jumped to the other cup / a bottle (224 / 635 mm "moves" -> false CUP_MOVED_BEFORE_CONTACT, names swapped)
+TRACK_GATE_M = 0.06            # a detection takes a known cup's name only within this distance of its last position
+TRACK_OCCLUDED_M = 0.04        # a cup not seen whole takes a gripper-occluded detection within this distance
+NOT_CUP_MEMORY_M = 0.04        # detections near an object the vision review called "not a cup" stay not cups
+# V4.13.2 REPEATED PLAN FAILURE (user real run 11:16: Try harder repeated one failing plan 19 times, ~17 s each)
+PLAN_SAME_FAILS_MAX = 2        # the same pair failing this often with the cups not moved -> answer at once, stop
+PLAN_SAME_POS_M = 0.01         # cups "not moved" between two plans: both within this distance
+REACH_COMFORT_M = 0.42         # cups the user's real runs grasped and placed stood <= 0.41 m from the base (info only)
 LENIENT_TILT_DEG = 25.0        # ... or clearly knocked over (tilt change, fresh view)
 _LAST_ANGLES = {}              # V3.68 FAST PLAN: profile name -> (grasp rel deg, place rel deg) of the last good plan
 PATH_MARGIN_DEG = 4.0          # every point of an executed path keeps all joints >= 4 deg inside the MuJoCo limits
@@ -400,6 +409,19 @@ def _ik_tools():
 
 
 _IK = {}
+# V4.13.2 IK SOLVER LOG: which solver answered and how long it took (reset + reported by the real best-of plan)
+IK_STATS = {"curobo_ok": 0, "curobo_fail": 0, "curobo_s": 0.0, "fast_ok": 0, "fast_fail": 0, "fast_s": 0.0}
+
+
+def ik_stats_reset():
+    for k_ in IK_STATS:
+        IK_STATS[k_] = 0.0 if k_.endswith("_s") else 0
+
+
+def ik_stats_text():
+    st = IK_STATS
+    return (f"cuRobo {st['curobo_ok']} 解出 / {st['curobo_fail']} 没解出（{st['curobo_s']:.1f} s）· "
+            f"FastIK {st['fast_ok']} 解出 / {st['fast_fail']} 没解出（{st['fast_s']:.1f} s）")
 
 
 def ik_chain(chain, q_start=None, start_first=True):
@@ -426,13 +448,20 @@ def ik_chain(chain, q_start=None, start_first=True):
         if not name.startswith("~"):
             try:
                 import NERO_V487_CuRobo_IK as C487
+                t_cu = time.time()
                 q_cu, _why_cu = C487.solve_pose(_IK["t"][0], q_prev if q_prev else seeds[0], p, R)
+                if _why_cu != "curobo_unavailable":
+                    IK_STATS["curobo_s"] += time.time() - t_cu
+                    IK_STATS["curobo_ok" if q_cu is not None else "curobo_fail"] += 1
                 if q_cu is not None:
                     q, pe, re = q_cu, 0.0, 0.0
             except Exception:
                 pass
         if q is None:
+            t_fa = time.time()
             q, pe, re = pose_ik(U, J, JOINT_LIMITS, seeds, T, [float(v) for v in p], np.asarray(R).tolist(), iters=60)
+            IK_STATS["fast_s"] += time.time() - t_fa
+            IK_STATS["fast_ok" if q is not None else "fast_fail"] += 1
         if q is None:
             return {"ok": False, "why": f"{name}: no 6-DoF IK (pos {pe * 1000:.1f} mm, rot {re:.1f} deg)",
                     "min_margin_deg": None, "binding": name, "q": qs}
@@ -524,6 +553,7 @@ def plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=None, lo
     best = None
     tried = 0
     grasp_found = False
+    timed_out = False                              # V4.13.2 PLAN TRUE REASON: the search was cut by the time budget
     # V3.68 FAST PLAN: the wide search may use a coarser step and a time budget (real profile; simulation unchanged)
     step = int(getattr(profile, "wide_step_deg", 15) or 15) if _wide else 15
     budget = getattr(profile, "plan_time_budget_s", None) if _wide else None
@@ -544,8 +574,10 @@ def plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=None, lo
         for a_ in _angle_order(math.degrees(base_dir(d_rim)) - 35.0, step=15, span=45):
             if all(abs(a_ - b_) > 1e-4 for b_ in p_angles):
                 p_angles.append(a_)
+    n_total = len(g_angles) * len((profile or OFFICIAL_PROFILE).flips) * (2 if q_start is not None else 1)
     for phi in g_angles:
         if over():
+            timed_out = True
             break
         for flip in (profile or OFFICIAL_PROFILE).flips:
             p, R = pinch_tcp(s_rim, phi, depth, flip, tilt, profile)
@@ -564,6 +596,7 @@ def plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=None, lo
                 lift_tcp = p + [0, 0, dz_lift]
                 for phi_p in p_angles:
                     if over():
+                        timed_out = True
                         break
                     p1, R1 = pinch_tcp(rim_lift, phi_p, depth, flip, tilt, profile)
                     p2, _ = pinch_tcp(rim_rel, phi_p, depth, flip, tilt, profile)
@@ -600,7 +633,14 @@ def plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=None, lo
         return plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=q_start, log=log, _wide=True,
                               profile=profile, path_validator=path_validator)
     if not grasp_found:
-        return {"ok": False, "reason": "GRASP_UNREACHABLE", "detail": f"no reachable rim pinch on the source cup ({tried} tried)"}
+        if timed_out:                              # V4.13.2: not searched to the end -> say so (V4.13.1: "(0 tried)")
+            return {"ok": False, "reason": "PLAN_TIME_BUDGET", "searched": False, "tried": tried, "total": n_total,
+                    "detail": (f"grasp search stopped by the time budget after {tried} of {n_total} candidates"
+                               if tried else "grasp search not started: no time left in the budget")
+                              + " - reachability NOT decided"}
+        return {"ok": False, "reason": "GRASP_UNREACHABLE", "searched": True, "tried": tried, "total": n_total,
+                "detail": f"no reachable rim pinch on the source cup (all {tried} candidates tried"
+                          + (", every rim angle" if _wide else f", rim angles within +-45 deg of the knob angle") + ")"}
     best_g, best_p = (best["g"], best["p"]) if best else (None, None)
     flip = best_g["flip"] if best_g else False
     lift_tcp = best_g["tcp"] + [0, 0, dz_lift] if best_g else None
@@ -612,8 +652,11 @@ def plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=None, lo
             log("[INFO] [V3.63 CUP PLAN] no reachable chain within +-45 / +-90 deg of the knob angles -> wide search")
         return plan_cup_stack(knobs, src_rim, src_quat, dst_rim, dst_quat, q_start=q_start, log=log, _wide=True,
                               profile=profile, path_validator=path_validator)
+    if best_p is None and timed_out:
+        return {"ok": False, "reason": "PLAN_TIME_BUDGET", "searched": False, "tried": tried, "total": n_total,
+                "detail": "a grasp was found but the place search was stopped by the time budget - reachability NOT decided"}
     if best_p is None:
-        return {"ok": False, "reason": "PLACE_UNREACHABLE",
+        return {"ok": False, "reason": "PLACE_UNREACHABLE", "searched": True,
                 "detail": "the source cup can be grasped but no reachable carry/release pose over the target with the same grip"}
     wq = lambda R: R_to_quat_xyzw(R)
     wps = [("pregrasp", best_g["tcp"] + (profile or OFFICIAL_PROFILE).pre_offset(best_g["R"], pre), best_g["R"]), ("grasp", best_g["tcp"], best_g["R"]),
@@ -1398,6 +1441,8 @@ class CupSkills:
             io.emit(f"[INFO] [V3.64 CUP] {self.prof.name}: release gap capped at {cap:.0f} mm (one-side pinch, "
                     "the cup leans slightly in the grip)")
         self.cam = {}                  # name -> perceived cup entry
+        self.not_cup_xy = []           # V4.13.2: x-y of objects the vision review called "not a cup" (kept across frames)
+        self.plan_fails = []           # V4.13.2: [(source, target, src xy, dst xy, reason, verification)] decided failures
         self.cam_stack = None          # {"upper", "lower", "height_mm", "base_dz_mm", "nested_full"} when nested
         self.cam_single_h = None       # measured height of a single cup (rim bead included) for the nested check
         self.placed = None             # (upper, lower) of the last release
@@ -1424,7 +1469,37 @@ class CupSkills:
             raise self._Abort("PERCEPTION_UNAVAILABLE", {"detail": str(exc)[:300]})
         g = geom()
         ndz = float(self.k["cup_nested_height_mm"]) / 1000.0
-        found = [c for c in res.get("cups", []) if c.get("kind") in ("cup", "stack")]
+        # V4.13.2 NOT-A-CUP MEMORY: the vision review runs at the key perceptions only; the check frames in between
+        # must not take a bottle the review already rejected for a cup
+        for d_ in res.get("dets") or []:
+            if d_.get("kind") == "not_cup" and d_.get("base_xyz_m"):
+                xy_ = np.asarray(d_["base_xyz_m"][:2], float)
+                if all(np.linalg.norm(xy_ - m_) > 0.02 for m_ in self.not_cup_xy):
+                    self.not_cup_xy.append(xy_)
+        prev0 = {n: e for n, e in self.cam.items() if n != self.held}
+
+        def _not_cup_mem(c_):
+            if not self.not_cup_xy or not c_.get("base_xyz_m"):
+                return False
+            b_ = np.asarray(c_["base_xyz_m"][:2], float)
+            if any(np.linalg.norm(b_ - e_["base"][:2]) < 0.025 for e_ in prev0.values()):
+                return False                         # where a tracked cup stands: keep it
+            return any(np.linalg.norm(b_ - m_) < NOT_CUP_MEMORY_M for m_ in self.not_cup_xy)
+        found = [c for c in res.get("cups", []) if c.get("kind") in ("cup", "stack") and not _not_cup_mem(c)]
+        if str(tag).startswith(("observe_scene", "locate")) and self.placed is None and self.held is None and not self.cam:
+            # V4.13.2 MORE THAN TWO CUPS: the task knows two cups; with more on the table it cannot tell which two
+            # are meant -> list them and stop (the user removes the extra ones)
+            n_cups = sum(2 if c["kind"] == "stack" else 1 for c in found)
+            if n_cups > 2:
+                lst = [{"xyz_m": [round(float(v), 3) for v in c["base_xyz_m"]], "kind": c["kind"],
+                        "height_mm": c.get("height_mm"), "yolo_name": c.get("name"), "det_id": c.get("det_id")}
+                       for c in found]
+                self.io.emit(f"[FAIL] [V4.13.2 CUP] 桌上认出 {n_cups} 个杯子（任务只认 2 个）："
+                             + "；".join(f"{d_['det_id'] or '?'} {d_['yolo_name'] or ''} ({d_['xyz_m'][0]:+.3f}, "
+                                         f"{d_['xyz_m'][1]:+.3f}) 高 {d_['height_mm']} mm" for d_ in lst)
+                             + " → 拿走多余的杯子（或不是杯子的东西）后再运行")
+                raise self._Abort("TOO_MANY_CUPS", {"cups": lst, "detail": "more than two cups on the table: "
+                                                    "remove the extra ones and run again"})
         if str(tag).startswith(("observe_scene", "locate")) and self.placed is None and self.held is None and len(found) < 2:
             occs = [c for c in res.get("cups", []) if c.get("kind") == "occluded" and c.get("base_xyz_m")]
             if 0 < len(found) + len(occs) <= 2:
@@ -1438,14 +1513,15 @@ class CupSkills:
         if h_vals and self.cam_single_h is None:
             self.cam_single_h = float(np.median(h_vals))
         new, stack = {}, None
-        prev = {n: e for n, e in self.cam.items() if n != self.held}
+        prev = prev0
         free_names = [n for n in CUPS if n != self.held]
-        def _sort_key(c_):
-            b_ = np.asarray(c_["base_xyz_m"][:2], float)
-            if prev and len(found) > len(free_names):
-                return (min((float(np.linalg.norm(prev[n_]["base"][:2] - b_)) for n_ in free_names if n_ in prev), default=9.0), float(b_[1]))
-            return (0.0, float(b_[1]))
-        for c in sorted(found, key=_sort_key):
+        # cups this task moved itself (the last release): they may legitimately be far from their last estimate
+        jump_ok = set(self.placed or ())
+        # a fresh whole-scene look (re-observe after a failure, the arm away) may re-bind a cup that was pushed away
+        if str(tag).startswith(("observe_scene", "locate")) and self.held is None:
+            jump_ok |= set(free_names)
+        singles_f = []
+        for c in found:
             b = np.asarray(c["base_xyz_m"], float)
             t_deg = float(c.get("tilt_deg") or 0.0)
             c_h = c.get("height_mm") if c.get("height_mm") is not None else c.get("height_depth_mm")
@@ -1465,18 +1541,57 @@ class CupSkills:
                 new[lower] = self._entry(b, t_deg, {"in_stack": "lower"})
                 new[upper] = self._entry(b + [0, 0, ndz], t_deg, {"in_stack": "upper"})
                 continue
+            singles_f.append((c, b, t_deg, c_h))
+        # V4.13.2 CUP TRACKING GATE: global nearest pairs first (not detection order), each within TRACK_GATE_M
+        assign = {}                                   # detection index -> name
+        if prev:
+            pairs = sorted((float(np.linalg.norm(prev[n]["base"][:2] - b[:2])), i, n)
+                           for i, (c, b, t_deg, c_h) in enumerate(singles_f) for n in free_names
+                           if n in prev and n not in new)
+            for dist, i, n in pairs:
+                if i in assign or n in assign.values() or dist > TRACK_GATE_M:
+                    continue
+                assign[i] = n
+            # a cup this task moved (or a name never seen) may take the nearest detection left over
+            for n in free_names:
+                if n in new or n in assign.values() or (n in prev and n not in jump_ok):
+                    continue
+                rest = [i for i in range(len(singles_f)) if i not in assign]
+                if rest:
+                    ref = prev[n]["base"][:2] if n in prev else None
+                    i = (min(rest, key=lambda i_: float(np.linalg.norm(singles_f[i_][1][:2] - ref))) if ref is not None
+                         else min(rest, key=lambda i_: float(singles_f[i_][1][1])))
+                    assign[i] = n
+            for i, (c, b, t_deg, c_h) in enumerate(singles_f):
+                if i not in assign:
+                    near = min((float(np.linalg.norm(prev[n]["base"][:2] - b[:2])) for n in prev), default=None)
+                    self.io.emit(f"[INFO] [V4.13.2 CUP] {tag}: 一个杯形检测 ({b[0]:+.3f}, {b[1]:+.3f}) 离已知杯子最近 "
+                                 + (f"{near * 1000:.0f} mm" if near is not None else "-") + "，超出跟踪范围 "
+                                 f"{TRACK_GATE_M * 1000:.0f} mm → 不改杯子编号（不当作杯子移动）")
+        else:
             cand = [n for n in free_names if n not in new]
-            if not cand:
-                continue
-            if prev:
-                name = min(cand, key=lambda n: np.linalg.norm(prev[n]["base"][:2] - b[:2]) if n in prev else 9.0)
-            else:
-                name = cand[0]
+            for i, (c, b, t_deg, c_h) in enumerate(sorted(singles_f, key=lambda x: float(x[1][1]))):
+                if i < len(cand):
+                    assign[singles_f.index((c, b, t_deg, c_h))] = cand[i]
+        for i, name in assign.items():
+            c, b, t_deg, c_h = singles_f[i]
             new[name] = self._entry(b, t_deg, {"height_mm": c_h, "fit_rms_mm": c.get("fit_rms_mm")})
             # V3.74: only while nothing is held - a cup carried above the target hides the target's rim and its
             # silhouette reads short (twin: 109.5 instead of 125 mm), which spoiled the "taller after the release" check
             if self.placed is None and self.held is None and c_h is not None and float(c_h) > 0:
                 self.single_h[name] = float(c_h)
+        # V4.13.2: a known cup not seen whole (the gripper hides it) takes a gripper-occluded detection near its last
+        # position (a position from the visible lower wall) before falling back to the stale estimate
+        occs = [c for c in res.get("cups", []) if c.get("kind") == "occluded" and c.get("base_xyz_m")]
+        for n, e in prev.items():
+            if n in new or not occs:
+                continue
+            oc = min(occs, key=lambda c_: float(np.linalg.norm(np.asarray(c_["base_xyz_m"][:2]) - e["base"][:2])))
+            if float(np.linalg.norm(np.asarray(oc["base_xyz_m"][:2]) - e["base"][:2])) < TRACK_OCCLUDED_M:
+                occs.remove(oc)
+                nb_ = np.asarray(oc["base_xyz_m"], float)
+                new[n] = dict(e, base=nb_, rim=nb_ + (np.asarray(e["rim"], float) - np.asarray(e["base"], float)),
+                              occluded=True)
         for n, e in prev.items():                   # not seen now (occluded by the arm): keep the last estimate
             if n not in new:
                 new[n] = dict(e, stale=True)
@@ -1580,6 +1695,20 @@ class CupSkills:
         st = SC.cup_task_state(s["rim"], s["quat"], t["rim"], t["quat"], origin="rim")
         if st["stacked"]:
             return self._res("plan_cup_stack", True, st, reason="ALREADY_STACKED", nxt=["verify_stack"])
+        # V4.13.2 DISTANCE FACTS + REPEATED FAILURE: the planner decides reachability (IK found -> go, none -> cannot);
+        # the distances only explain a failure; the same failed pair with unmoved cups is not searched a third time
+        sxy, txy = np.asarray(s["base"][:2], float), np.asarray(t["base"][:2], float)
+        dist = {source_cup: round(float(np.linalg.norm(sxy)), 3), target_cup: round(float(np.linalg.norm(txy)), 3)}
+        same = [f for f in self.plan_fails if f[0] == source_cup and f[1] == target_cup
+                and np.linalg.norm(f[2] - sxy) < PLAN_SAME_POS_M and np.linalg.norm(f[3] - txy) < PLAN_SAME_POS_M]
+        if len(same) >= PLAN_SAME_FAILS_MAX:
+            v = dict(same[-1][5], repeated_failures=len(same), cups_moved=False,
+                     note=f"the same plan failed {len(same)} times with both cups where they are now - searching again "
+                          "gives the same answer; move the far cup closer to the robot base (or swap the cups) and "
+                          "observe_scene again")
+            self.io.emit(f"[FAIL] [V4.13.2 CUP PLAN] {source_cup} → {target_cup} 已经 {len(same)} 次规划失败（{same[-1][4]}），"
+                         f"杯子没挪动 → 不再重复搜索。{self._reach_hint(dist)}")
+            return self._res("plan_cup_stack", False, v, reason=same[-1][4], nxt=["stop_and_report"])
         try:
             q_now = self.io.current_q()               # V3.63: plan from the robot's real joints (its IK branch)
         except Exception:
@@ -1607,8 +1736,15 @@ class CupSkills:
         if plan.get("ok") and self.prof.remember_angles and plan["min_joint_margin_deg"] >= MIN_MARGIN_RELAXED_DEG:
             _LAST_ANGLES[self.prof.name] = (plan["grasp_rim_angle_rel_deg"], plan["place_rim_angle_rel_deg"])
         if not plan["ok"]:
-            return self._res("plan_cup_stack", False, {"detail": plan.get("detail")}, reason=plan["reason"],
-                             nxt=["stop_and_report"])
+            v = {"detail": plan.get("detail"), "distance_from_base_m": dist,
+                 "search_complete": bool(plan.get("searched", True))}
+            if plan.get("searched", True):
+                self.plan_fails.append((source_cup, target_cup, sxy, txy, plan["reason"], v))
+                if self.camera:
+                    self.io.emit(f"[WARN] [V4.13.2 CUP PLAN] {source_cup} → {target_cup}：{plan['reason']}（搜索已完成）。"
+                                 + self._reach_hint(dist))
+            return self._res("plan_cup_stack", False, v, reason=plan["reason"],
+                             nxt=(["stop_and_report"] if plan.get("searched", True) else ["plan_cup_stack"]))
         if plan["min_joint_margin_deg"] < MIN_MARGIN_RELAXED_DEG:
             return self._res("plan_cup_stack", False, {"min_joint_margin_deg": plan["min_joint_margin_deg"],
                                                        "binding": plan["grasp_binding"] if plan["grasp_margin_deg"] <=
@@ -1626,42 +1762,76 @@ class CupSkills:
         return self._res("plan_cup_stack", True, {"min_joint_margin_deg": plan["min_joint_margin_deg"]},
                          nxt=["pick_cup"], warnings=warn, plan=pub)
 
+    @staticmethod
+    def _reach_hint(dist):
+        """V4.13.2: which cup stands far from the base (info for the user; the planner decided reachability)"""
+        far = sorted(((d_, n_) for n_, d_ in dist.items()), reverse=True)
+        txt = "；".join(f"{n_} 离基座 {d_:.2f} m" for d_, n_ in far)
+        d0, n0 = far[0]
+        if d0 > REACH_COMFORT_M:
+            txt += (f" → {n0} 比较远（实机成功抓放过的杯子都在 {REACH_COMFORT_M - 0.01:.2f} m 以内），"
+                    f"把它往基座方向挪约 {(d0 - REACH_COMFORT_M + 0.02) * 100:.0f} cm 再试")
+        return txt
+
     def _plan_best_of(self, s, t, q_now, last):
         """V3.69 BEST-OF PLAN (real profile): the last good rim angles, the narrow window and - when the best is still
-        below the preferred margin - the wide search, all within ONE time budget counted from here; the plan with the
-        largest joint margin wins (V3.68 kept a 4.9 deg wide result although the narrow search had 6.1 deg)"""
+        below the preferred margin - the wide search; the plan with the largest joint margin wins.
+        V4.13.2 STAGE BUDGETS (user real run 2026-12-02 11:16): the three stages shared one deadline, the "last" stage
+        used it up, narrow then reported "(0 tried)" and wide never ran - 19 identical failures.  Now each stage has
+        its own time: last <= 30 % of the budget (max 4 s), narrow and wide always run when needed; the reason is
+        the one of a search that ran to the end, or PLAN_TIME_BUDGET (not decided); the IK solver use is logged."""
         t0 = time.time()
-        dead = t0 + float(self.prof.plan_time_budget_s)
+        B = float(self.prof.plan_time_budget_s)
         enough = max(MIN_MARGIN_RELAXED_DEG, self.prof.wide_search_below_deg or 0.0, MIN_MARGIN_DEG)
         cands = []
+        ik_stats_reset()
 
         def _good_enough():
             # V3.71 PLAN EARLY STOP: a candidate with the preferred margin is taken at once (V3.70: every plan used
             # the whole 15 s budget although the first candidate already had 8 deg)
             return any(c[1].get("ok") and c[1]["min_joint_margin_deg"] >= enough for c in cands)
         pv = getattr(self.io, "cup_path_validator", None)
+
+        def _stage(name, knobs, wide, share_s):
+            ts = time.time()
+            p_ = plan_cup_stack(knobs, s["rim"], s["quat"], t["rim"], t["quat"], q_start=q_now, profile=self.prof,
+                                _wide=wide, allow_wide=False, deadline=ts + max(0.5, share_s), path_validator=pv)
+            p_["_stage_s"] = round(time.time() - ts, 1)
+            cands.append((name, p_))
         if last is not None:
             k2 = dict(self.k, cup_grasp_rim_angle_deg=last[0], cup_place_rim_angle_deg=last[1])
-            cands.append(("last", plan_cup_stack(k2, s["rim"], s["quat"], t["rim"], t["quat"], q_start=q_now,
-                                                 profile=self.prof, allow_wide=False, deadline=dead, path_validator=pv)))
+            _stage("last", k2, False, min(4.0, 0.3 * B))
         if not _good_enough():
-            cands.append(("narrow", plan_cup_stack(self.k, s["rim"], s["quat"], t["rim"], t["quat"], q_start=q_now,
-                                                   profile=self.prof, allow_wide=False, deadline=dead, path_validator=pv)))
+            _stage("narrow", self.k, False, max(0.4 * B, (t0 + B - time.time()) / 2.0))
         good = [c for c in cands if c[1].get("ok")]
         best_m = max((c[1]["min_joint_margin_deg"] for c in good), default=-1.0)
-        if best_m < max(MIN_MARGIN_RELAXED_DEG, self.prof.wide_search_below_deg or 0.0) and time.time() < dead:
-            cands.append(("wide", plan_cup_stack(self.k, s["rim"], s["quat"], t["rim"], t["quat"], q_start=q_now,
-                                                 profile=self.prof, _wide=True, allow_wide=False, deadline=dead, path_validator=pv)))
+        if best_m < max(MIN_MARGIN_RELAXED_DEG, self.prof.wide_search_below_deg or 0.0):
+            _stage("wide", self.k, True, max(0.35 * B, t0 + B - time.time()))
         good = [c for c in cands if c[1].get("ok")]
-        txt = " · ".join(f"{n} " + (f"{p['min_joint_margin_deg']}°" if p.get("ok") else str(p.get("reason")))
-                         for n, p in cands)
+
+        def _one(n, p):
+            if p.get("ok"):
+                r_ = f"{p['min_joint_margin_deg']}°"
+            else:
+                r_ = str(p.get("reason"))
+                if p.get("total"):
+                    r_ += f" ({p.get('tried')}/{p.get('total')}" + ("" if p.get("searched") else "，没搜完") + ")"
+            return f"{n} {r_} {p.get('_stage_s', 0):.1f} s"
+        txt = " · ".join(_one(n, p) for n, p in cands)
+        ik_txt = ik_stats_text()
         if not good:
-            self.io.emit(f"[WARN] [V3.69 CUP PLAN] no plan ({txt}) in {time.time() - t0:.1f} s")
-            return cands[-1][1]
+            self.io.emit(f"[WARN] [V4.13.2 CUP PLAN] no plan ({txt}) in {time.time() - t0:.1f} s | IK: {ik_txt}")
+            full = [p for n, p in cands if p.get("searched")]
+            # a search that ran to the end decides (the wide one first: it covers every rim angle)
+            pick = next((p for n, p in reversed(cands) if p.get("searched")), None) if full else None
+            out = dict(pick if pick is not None else cands[-1][1])
+            out["detail"] = (str(out.get("detail") or "") + f" | stages: {txt} | IK: {ik_txt}")[:600]
+            out["stages"] = txt
+            return out
         name, plan = max(good, key=lambda c: c[1]["min_joint_margin_deg"])
         self.io.emit(f"[INFO] [V3.69 CUP PLAN] {txt} -> {name} ({plan['min_joint_margin_deg']}°, grasp "
                      f"{plan['grasp_rim_angle_rel_deg']:+.0f}° place {plan['place_rim_angle_rel_deg']:+.0f}°) in "
-                     f"{time.time() - t0:.1f} s (budget {self.prof.plan_time_budget_s:.0f} s)")
+                     f"{time.time() - t0:.1f} s (budget {self.prof.plan_time_budget_s:.0f} s) | IK: {ik_txt}")
         return plan
 
     # ------------------------------------------------------------------ V3.63 JOINT-SPACE SAFE MOTION
@@ -2564,6 +2734,9 @@ Rules:
 5. Success only when verify_stack returns ok=true. Report fully_nested (nested_full) as well.
 6. GRASP_UNREACHABLE / PLACE_UNREACHABLE / JOINT_MARGIN_TOO_SMALL / CUP_NOT_UPRIGHT / TARGET_UNREACHABLE /
    SAFETY_LATCH_NOT_CLEARED: stop and report; do not try other motions.
+   PLAN_TIME_BUDGET (search cut by time, reachability not decided): call plan_cup_stack ONCE more. TOO_MANY_CUPS:
+   stop and report the listed cups (the user removes the extra ones). In a failed plan, physical_verification.
+   distance_from_base_m says how far each cup stands from the robot base - report it.
 6b. SAFETY_STOP: the simulator stopped the arm (e.g. a joint limit); the skill already ran STOP + RECOVER
    (physical_verification.latch_recovered) and a held cup stays in the gripper. If latch_recovered=true and the
    recommended actions contain the same tool: call observe_scene, then that tool ONCE more (it re-plans from the current
@@ -2632,6 +2805,13 @@ def try_harder_suggestions(name, args, res):
                "observe_scene once more without moving (a cup is held)",
                "if one cup has no depth, still try plan_cup_stack with that cup as the TARGET (its position is used only "
                "for the place)"]
+    elif name == "plan_cup_stack" and (res.get("physical_verification") or {}).get("repeated_failures"):
+        # V4.13.2: the same plan failed twice with the cups unmoved - only a change on the table can help
+        return {"failed_tool": name, "reason": reason,
+                "suggestions": [f"plan_cup_stack(source_cup='{dst}', target_cup='{src}') if not tried yet",
+                                "otherwise stop_and_report: say which cup is too far from the base "
+                                "(physical_verification.distance_from_base_m) and that it must be moved closer"],
+                "do_not_give_up": "searching the same plan again cannot change the answer"}
     elif name == "plan_cup_stack":
         out = [f"plan_cup_stack(source_cup='{dst}', target_cup='{src}') - the swapped order may be reachable",
                "return_to_safe_pose, observe_scene, then plan_cup_stack again (cup positions are re-measured, other rim "

@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-VERSION = "V4.13.1"
+VERSION = "V4.13.2"
 MARKER_V493 = "V4.9.3 TASK-START RECOVERY + SAFETY STOP + SINGULARITY + EGG ROLL"
 MARKER_V4101 = "V4.10.1 PITCH CHANGE + RIGID TWIN HOLD + BRIDGE FIX"
 MARKER_V4102 = "V4.10.2 RIGID WELD HOLD IN THE GUI SIMULATION"
@@ -41,6 +41,7 @@ MARKER_V4113 = "V4.11.3 SAFETY-STOP RECORD + SIM PYTHON FOR PICTURES + RETRY + E
 MARKER_V412 = "H1 V2 MOTION CHUNKS + ANY APPROACH DIRECTION + STABILITY + LIFT PROBE"
 MARKER_V413 = "V4.13 SIM2REAL: H1 V1 PROFILE ON THE REAL ARM + REAL HEIGHT MAP"
 MARKER_V4131 = "V4.13.1 REAL CHECK: FLYING PIXELS + DEPTH HOLES + SOFT-OBJECT HOLD + PLAN MODE PARK"
+MARKER_V4132 = "V4.13.2 REAL RUN FIXES: THIN-WALL HOLD + NO RELEASE IN THE AIR + CLUTTER / PHANTOMS + PREVIEW BUDGET"
 MARKER_V491 = "V4.9.1 DENSE LINES + REACHABILITY"
 MARKER_V492 = "V4.9.2 REAL-LIKE PERCEPTION + LLM EVAL + COMPACT OUTPUTS"
 MARKER = "V4.8.9 GENERAL PICK&PLACE CHUNK LLM"
@@ -58,14 +59,26 @@ PLACE_MIN_CLEAR_MM = 3.0       # V4.12: at release the held object's bottom stay
 import NERO_V49_Geometry as G49  # noqa: E402
 
 
+def _strip_index(p: str) -> str:
+    """V4.13.2 PROMPT INDEX: "cup_1" / "cup 2" in a task names one of several cups; the detector needs the class
+    word ("cup") - the index made YOLOE prompts "cup_1" and ids like "cup_1_1" """
+    q = re.sub(r"[_\s#-]*\d+$", "", str(p).strip())
+    return q if q else str(p).strip()
+
+
 def _clean_prompts(prompts: Any) -> List[str]:
     if isinstance(prompts, str):
         parts = [p.strip() for p in re.split(r"[,，;；\n]+", prompts) if p.strip()]
-        return parts or ["object"]
-    if isinstance(prompts, (list, tuple)):
-        out = [str(p).strip() for p in prompts if str(p).strip()]
-        return out or ["object"]
-    return ["object"]
+    elif isinstance(prompts, (list, tuple)):
+        parts = [str(p).strip() for p in prompts if str(p).strip()]
+    else:
+        parts = []
+    out: List[str] = []
+    for p in parts:
+        q = _strip_index(p)
+        if q and q not in out:
+            out.append(q)
+    return out or ["object"]
 
 
 def _parse_target_xyz(target_id_or_xyz: str) -> Optional[np.ndarray]:
@@ -345,6 +358,12 @@ class GeneralPickPlaceSkills:
         v = dict(ver or {})
         if reason:
             v["reason"] = reason
+            # V4.13.2 CALIBRATION CHECK (warning only): a failure carries the camera calibration estimate
+            cc = (getattr(self, "last_obs", None) or {}).get("calibration_check")
+            if cc and cc.get("status") != "ok":
+                v.setdefault("calibration_check", {k: cc.get(k) for k in ("table_tilt_deg_median",
+                                                                          "table_offset_mm_median",
+                                                                          "est_position_error_mm", "status")})
         out = {
             "ok": bool(ok),
             "tool": tool,
@@ -440,13 +459,19 @@ class GeneralPickPlaceSkills:
         rel = res.get("relations")
         if rel is None:
             rel = G49.relations([d for d in descs if "open_cavity" in d or "size_mm" in d])
-        seen, other = [], []
+        seen, other, seen_d = [], [], []
+        fm = self._fingers()
         for d in descs:
             if self._matches(d["label"], d["object_id"], p_list):
-                seen.append(self._compact_desc(d, prev_desc.get(d["object_id"])))
+                cd = self._compact_desc(d, prev_desc.get(d["object_id"]))
+                if "unchanged" not in cd:
+                    cd.update(self._width_facts(d, fm))
+                seen.append(cd)
+                seen_d.append(d)
             else:
                 other.append({"object_id": d["object_id"], "center_xyz_m": d["center_xyz_m"], "top_z_m": d["top_z_m"],
                               "size_mm": d.get("size_mm"), "note": "seen by the depth camera, not matched by the prompts"})
+        other, far = self._near_others(other, seen_d)
         if self.stage == "IDLE":
             self.stage = "OBSERVED"
         spec = self._fingers().llm_spec()
@@ -458,6 +483,8 @@ class GeneralPickPlaceSkills:
                              "the closing line (pad to pad); pitch_deg tilts the gripper about that line; the gripper "
                              "always approaches and lifts vertically")
         extra = {"objects": seen, "other_objects": other, "relations": rel}
+        if far:
+            extra["other_objects_far"] = far
         # V4.9.2 COMPACT OUTPUTS: the gripper geometry and the field legend once per task, then a pointer
         if not getattr(self, "_spec_sent", False):
             extra.update(gripper=spec, legend=({k: v for k, v in DESC_LEGEND.items() if k != "stability_estimate"}
@@ -468,6 +495,63 @@ class GeneralPickPlaceSkills:
         return self._res("perceive_objects", True,
                          {"prompts": p_list, "count": len(seen), "table_z_m": round(zt, 4)},
                          nxt=["preview_grasp"] if seen else ["perceive_objects"], **extra)
+
+    # V4.13.2 OBJECT LIST: the LLM gets the other objects near the named ones; the rest is a count (all of them stay
+    # in the height map, so every collision check still sees them).  Specks (< 10 mm across and < 10 mm high) are
+    # not listed at all.  (User real run 2026-12-02: 11 "unidentified" objects, most far from the cups.)
+    NEAR_OTHER_M = 0.12
+    SPECK_MM = 10.0
+
+    def _near_others(self, other, seen_d):
+        if not other:
+            return other, None
+        keep, n_far, n_speck = [], 0, 0
+        for o in other:
+            sz = [float(v) for v in (o.get("size_mm") or [0, 0])[:2]] or [0.0]
+            h_mm = (float(o["top_z_m"]) - float(self.last_obs.get("table_z_m") or 0.0)) * 1000.0 \
+                if o.get("top_z_m") is not None else 99.0
+            if max(sz) < self.SPECK_MM and h_mm < self.SPECK_MM:
+                n_speck += 1
+                continue
+            if not seen_d:
+                keep.append(o)
+                continue
+            c = np.asarray(o["center_xyz_m"][:2], float)
+            gap = min(float(np.linalg.norm(c - np.asarray(d["center_xyz_m"][:2], float)))
+                      - (max(sz) + max(float(v) for v in (d.get("size_mm") or [0, 0])[:2])) / 2000.0 for d in seen_d)
+            if gap <= self.NEAR_OTHER_M:
+                keep.append(o)
+            else:
+                n_far += 1
+        far = None
+        if n_far or n_speck:
+            far = {"count": n_far, "specks_not_listed": n_speck,
+                   "note": f"seen by the depth camera more than {self.NEAR_OTHER_M * 1000:.0f} mm from every object "
+                           "named in the prompts (specks: < 10 mm); not listed, but every collision check includes them"}
+        return keep, far
+
+    def _width_facts(self, d, fm):
+        """V4.13.2 GRIPPER WIDTH FACTS (measured, no advice): the narrowest footprint width vs the widest pad-face gap,
+        and for an object with an opening the wall thickness the rim measurement implies"""
+        out = {}
+        try:
+            sz = [float(v) for v in (d.get("size_mm") or [])[:2]]
+            gap_max = float(fm.max_open_mm) - 2000.0 * float(fm.face_off)
+            if sz:
+                out["narrowest_width_vs_open_pads_mm"] = {"narrowest_footprint_width": round(min(sz), 1),
+                                                          "widest_pad_face_gap": round(gap_max, 1),
+                                                          "fits_between_pads": bool(min(sz) < gap_max)}
+            cav = d.get("open_cavity") or {}
+            oh = cav.get("opening_half_width_mm") or {}
+            if oh and len(sz) == 2:
+                ws = [sz[0] / 2.0 - float(oh[k]) for k in ("+a", "-a") if oh.get(k) is not None] + \
+                     [sz[1] / 2.0 - float(oh[k]) for k in ("+b", "-b") if oh.get(k) is not None]
+                ws = [w for w in ws if w > 0]
+                if ws:
+                    out["rim_wall_thickness_estimate_mm"] = round(float(np.median(ws)), 1)
+        except Exception:
+            pass
+        return out
 
     def _compact_desc(self, d, prev=None):
         """V4.9.2 COMPACT OUTPUTS: what the LLM gets for one object (internal keys dropped, the legend is sent once);
@@ -936,8 +1020,36 @@ class GeneralPickPlaceSkills:
         if p_clamp is not None and p_lift is not None:
             facts["object_rose_mm"] = round(float(p_lift[2] - p_clamp[2]) * 1000.0, 1)
         rose_ok = facts.get("object_rose_mm") is None or facts["object_rose_mm"] >= 0.5 * float(self.grasp_plan["lift_height_mm"])
-        if not self._held_now(st) or not rose_ok:
+        held_now = self._held_now(st)
+        if not held_now and not self.is_sim:
+            # V4.13.2 RE-MEASURE: one gripper reading decided "lost" and the cup was let go in the air (user real run
+            # 2026-12-02 11:39); read again over ~0.6 s, the best reading counts
+            for _k in range(3):
+                time.sleep(0.2)
+                st2 = dict(self.io.gripper_state())
+                if self._held_now(st2):
+                    st, held_now = st2, True
+                    facts["held_on_recheck"] = True
+                    break
+            facts["gripper_after_lift"] = st
+        if not held_now or not rose_ok:
+            # V4.13.2 NO RELEASE IN THE AIR: when something may still be between the fingers (gap above "closed"),
+            # lower it back to where it was grasped before opening; fingers closed on to nothing -> open where we are
+            gap = st.get("gap_mm", st.get("opening_mm"))
+            maybe_in_hand = (not rose_ok and held_now) or (gap is not None and float(gap) > 0.3 and not self.is_sim)
+            if maybe_in_hand:
+                rb = self.io.move_line(f"V4.13.2 put back {oid}", W["grasp"][0], self.CK.R_to_quat_xyzw(W["grasp"][1]),
+                                       0.02)
+                facts["put_back_before_opening"] = bool(rb.get("ok"))
             self.io.gripper_open(om)
+            if maybe_in_hand:
+                self.io.move_line(f"V4.13.2 retreat {oid}", W["pregrasp"][0], self.CK.R_to_quat_xyzw(W["pregrasp"][1]),
+                                  0.035)
+            facts["note"] = ("after the lift the gripper reading said the object is not held"
+                             if not held_now else "the object did not rise with the gripper")
+            facts["gripper_note"] = ("held = the fingers stopped on something (gap above ~0.6 mm and not closed by "
+                                     "half of the clamp gap); the gripper opened "
+                                     + ("after lowering back to the grasp pose" if maybe_in_hand else "where it was"))
             self.stage = "OBSERVED"
             return self._res("execute_grasp_chunk", False, facts, reason="OBJECT_NOT_LIFTED",
                              nxt=["perceive_objects", "preview_grasp"])
@@ -1732,6 +1844,7 @@ There are no object-specific skills or rules: every grasp and place parameter is
 - perceive_objects gives measured geometry (center, top, bottom, footprint axes, cross sections, side profile, open cavity, relations) and the gripper's geometry. Labels come from the detector and may be wrong; the geometry is measured.
 - preview_grasp, plan_grasp_chunk and plan_place_chunk never move the arm; they report collisions, where each pad would touch, how far an object would be pushed, clearances and rejections.
 - execute_grasp_chunk and execute_place_chunk move the arm and report what was measured.
+- preview_grasp calls have their own allowance and do not count toward the tool steps.
 - If a required object is not detected, do not invent coordinates; report what is missing.
 - Finish with verify_and_park_chunk and report the outcome from its relations; do not claim more than it measured."""
 
@@ -1740,6 +1853,7 @@ There are no object-specific skills or rules: every grasp and place parameter is
 - perceive_objects gives measured geometry (center, top, bottom, footprint axes, cross sections, side profile, open cavity, relations) and the gripper's geometry. Labels come from the detector and may be wrong; the geometry is measured.
 - preview_grasp, plan_grasp_chunk, plan_place_chunk and plan_motion_chunk never move the arm; they report collisions, where each pad would touch, how far an object would be pushed, clearances and rejections.
 - execute_grasp_chunk, execute_place_chunk and execute_motion_chunk move the arm and report what was measured.
+- preview_grasp calls have their own allowance and do not count toward the tool steps.
 - If a required object is not detected, do not invent coordinates; report what is missing.
 - Finish with verify_and_park_chunk and report the outcome from its relations; do not claim more than it measured."""
 
@@ -1763,7 +1877,7 @@ def run_general_pick_place(io, task, mode="execute", agent=None, llm_cfg=None, r
     model = str(c.get("model") or "gpt-5.6-luna")
     api_key = str(c.get("api_key") or "")
     effort = str(c.get("reasoning_effort") or "low")
-    max_steps = max(10, min(60, int(c.get("max_tool_steps", 30))))
+    max_steps = max(10, min(100, int(c.get("max_tool_steps", 30))))   # V4.13.2: up to 100 (LLM panel)
     dry_run = (mode == "plan")
 
     with agent._lock:
@@ -1774,6 +1888,10 @@ def run_general_pick_place(io, task, mode="execute", agent=None, llm_cfg=None, r
     agent._last_response_id = None
     emit = io.emit
     rounds, steps, final = 0, 0, ""
+    # V4.13.2 PREVIEW BUDGET: preview_grasp moves nothing; it has its own allowance (2 x the steps, >= 40) and does
+    # not use up the tool steps (user real run 11:39: ~40 previews used most of the 50 steps)
+    n_exec, n_prev = 0, 0
+    max_previews = max(40, 2 * max_steps)
     u0 = dict(getattr(agent, "_usage_totals", {}) or {})
     TASK_STATS.clear()                       # V4.11 DOE: what happened in this task (read by the sim bridge)
     TASK_STATS.update(task=str(task), model=model, effort=effort, mode=mode, profile=sk.profile, t_start=time.time(), rounds=0, steps=0,
@@ -1820,9 +1938,15 @@ def run_general_pick_place(io, task, mode="execute", agent=None, llm_cfg=None, r
                 if agent._stop_event.is_set() or io.stop_ev.is_set():
                     raise RuntimeError("Task stopped by user")
                 steps += 1
-                if steps > max_steps:
-                    raise RuntimeError(f"tool step budget {max_steps} used up")
                 name = str(call.get("name", ""))
+                if name == "preview_grasp":
+                    n_prev += 1
+                    if n_prev > max_previews:
+                        raise RuntimeError(f"preview budget {max_previews} used up")
+                else:
+                    n_exec += 1
+                    if n_exec > max_steps:
+                        raise RuntimeError(f"tool step budget {max_steps} used up (previews not counted: {n_prev})")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except Exception:
@@ -2105,6 +2229,12 @@ DESC_LEGEND = {                        # V4.9.2: sent once per task instead of i
     "stability_estimate": "from the seen shape assuming uniform density: estimated centre of mass, horizontal distance "
                           "from it to the nearest footprint edge, the tilt at which the object would tip over, and "
                           "height / narrowest footprint width",
+    "narrowest_width_vs_open_pads_mm": "the object's narrowest footprint width and the widest gap between the pad faces "
+                                       "(max_opening minus the pad offsets); fits_between_pads = the whole object "
+                                       "fits between the open pads",
+    "rim_wall_thickness_estimate_mm": "outer half size minus the measured opening half width (median of the sides): "
+                                      "the rim wall the pads could close on",
+    "other_objects_far": "how many other things the camera saw far from the named objects (not listed one by one)",
     "enters_unobserved_space": "part of the gripper / held object would be in space the camera could not see (behind "
                                "an object), below the highest point anything hidden there could reach; collision "
                                "checks only use what was seen",

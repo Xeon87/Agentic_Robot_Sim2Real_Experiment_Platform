@@ -580,6 +580,7 @@ class VLALeRobotTabUI:
         logbar = ttk.Frame(bottom)
         logbar.pack(side="bottom", fill="x")
         ttk.Button(logbar, text="Copy Log", command=self.copy_log).pack(side="right")
+        ttk.Button(logbar, text="Clear Log", command=self.clear_log).pack(side="right", padx=(0, 4))   # V4.13.2 CLEAR LOG
         lf = ttk.Frame(bottom)
         lf.pack(side="top", fill="both", expand=True, pady=(3, 0))
         self.txt = tk.Text(lf, height=8, wrap="word", font=("TkFixedFont", 9))
@@ -606,6 +607,16 @@ class VLALeRobotTabUI:
             self.txt.clipboard_clear()
             self.txt.clipboard_append(t)
             self._log("[OK] [V4.6.2 UI] 日志已复制到剪贴板")
+        except Exception:
+            pass
+
+    def clear_log(self) -> None:
+        """V4.13.2 CLEAR LOG: empty the log box (files under logs/ keep everything)."""
+        try:
+            st = str(self.txt.cget("state"))
+            self.txt.configure(state="normal")
+            self.txt.delete("1.0", "end")
+            self.txt.configure(state=st)
         except Exception:
             pass
 

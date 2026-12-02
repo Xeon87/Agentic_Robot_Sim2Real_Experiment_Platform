@@ -100,8 +100,15 @@ def llm_env(provider, model, effort, steps, dry_run, key) -> dict:
 
 # ------------------------------------------------------------------------------------------------ LLM panel
 class LLMSettingsPanel:
-    def __init__(self, tk, ttk, parent, root, log=None, messagebox=None):
+    def __init__(self, tk, ttk, parent, root, log=None, messagebox=None, title=None, dry_run=True, init=None,
+                 steps_max=100, ui=None):
+        # V4.13.2 REAL LLM MENU: the 「Agentic实机任务」 page uses this same panel (title, no Dry run, its saved
+        # provider / model / effort / steps in `init`); the simulation page keeps the defaults (unchanged)
+        init = dict(init or {})
         self.tk, self.ttk, self.root, self.mb = tk, ttk, root, messagebox
+        # results of the worker threads (key check, model list) go back to the Tk thread through `ui` (the real page's
+        # queue); default: root.after (the console's main loop)
+        self._post = ui or (lambda fn: self.root.after(0, fn))
         self.log = log or (lambda s: None)
         self.store = KeyStore()
         P = providers()
@@ -116,17 +123,23 @@ class LLMSettingsPanel:
             dm = "gpt-6.1-sol"
         if dm not in self.models.get("openai", []):
             self.models.setdefault("openai", []).insert(0, dm)
-        self.v_prov = tk.StringVar(value=self.labels.get("openai", "OpenAI"))
-        self.v_model = tk.StringVar(value=os.environ.get("NERO_LLM_MODEL", dm))
-        self.v_effort = tk.StringVar(value="high")
-        self.v_steps = tk.StringVar(value="60")
+        p0 = init.get("provider") if init.get("provider") in self.labels else "openai"
+        self.v_prov = tk.StringVar(value=self.labels.get(p0, "OpenAI"))
+        m0 = init.get("model") or (os.environ.get("NERO_LLM_MODEL", dm) if p0 == "openai" else
+                                   ((self.models.get(p0) or [""])[0]))
+        if init.get("model") and m0 not in self.models.setdefault(p0, []):
+            self.models[p0].insert(0, m0)
+        self.v_model = tk.StringVar(value=m0)
+        self.v_effort = tk.StringVar(value=init.get("effort") or "high")
+        self.v_steps = tk.StringVar(value=str(init.get("max_steps") or 60))
         self.v_dry = tk.BooleanVar(value=False)
         self.v_key = tk.StringVar(value="")
         self.v_show = tk.BooleanVar(value=False)
         self.v_status = tk.StringVar(value="")
-        self.prov = "openai"
+        self.prov = p0
 
-        f = self.frame = ttk.LabelFrame(parent, text="LLM 设置（仿真用；启动仿真时传给仿真窗口，运行中不可修改）", padding=(10, 6))
+        f = self.frame = ttk.LabelFrame(parent, text=title or "LLM 设置（仿真用；启动仿真时传给仿真窗口，运行中不可修改）",
+                                        padding=(10, 6))
         for c in (1, 3):
             f.columnconfigure(c, weight=0)
         f.columnconfigure(9, weight=1)
@@ -136,7 +149,7 @@ class LLMSettingsPanel:
         self.c_prov.grid(row=0, column=1, sticky="w", pady=3)
         self.c_prov.bind("<<ComboboxSelected>>", self._on_provider)
         ttk.Label(f, text="模型").grid(row=0, column=2, sticky="w", padx=(14, 4))
-        self.c_model = ttk.Combobox(f, textvariable=self.v_model, values=self.models.get("openai", []), width=26)
+        self.c_model = ttk.Combobox(f, textvariable=self.v_model, values=self.models.get(p0, []), width=26)
         self.c_model.grid(row=0, column=3, sticky="w")
         self.b_refresh = ttk.Button(f, text="刷新模型列表", command=self.refresh_models)
         self.b_refresh.grid(row=0, column=4, sticky="w", padx=(6, 0))
@@ -144,10 +157,11 @@ class LLMSettingsPanel:
         self.c_eff = ttk.Combobox(f, textvariable=self.v_effort, values=EFFORTS, state="readonly", width=8)
         self.c_eff.grid(row=0, column=6, sticky="w")
         ttk.Label(f, text="最大工具步数").grid(row=0, column=7, sticky="w", padx=(14, 4))
-        self.s_steps = ttk.Spinbox(f, from_=10, to=100, increment=5, textvariable=self.v_steps, width=5)
+        self.s_steps = ttk.Spinbox(f, from_=10, to=steps_max, increment=5, textvariable=self.v_steps, width=5)
         self.s_steps.grid(row=0, column=8, sticky="w")
         self.c_dry = ttk.Checkbutton(f, text="Dry run（只规划不动）", variable=self.v_dry)
-        self.c_dry.grid(row=0, column=9, sticky="w", padx=(14, 0))
+        if dry_run:
+            self.c_dry.grid(row=0, column=9, sticky="w", padx=(14, 0))
 
         ttk.Label(f, text="API key").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=3)
         self.e_key = ttk.Entry(f, textvariable=self.v_key, show="*", width=46)
@@ -165,7 +179,7 @@ class LLMSettingsPanel:
         self.v_key.trace_add("write", lambda *_: self._update_status())
         self.widgets = [self.c_prov, self.c_model, self.b_refresh, self.c_eff, self.s_steps, self.c_dry, self.e_key,
                         self.c_show, self.b_check, self.b_save, self.b_del]
-        self._load_key("openai")
+        self._load_key(p0)
 
     # ---------------------------------------------------------------- state
     def _source(self):
@@ -253,7 +267,7 @@ class LLMSettingsPanel:
                 msg, ok = f"{label} API key 有效：可用模型 {len(ids)} 个", True
             except Exception as exc:
                 msg, ok = f"{label} API key 检测失败：{str(exc)[:160]}", False
-            self.root.after(0, lambda: (self.v_status.set(msg), self.log(f"[{'OK' if ok else 'WARN'}] [V4.10 LLM] {msg}")))
+            self._post(lambda: (self.v_status.set(msg), self.log(f"[{'OK' if ok else 'WARN'}] [V4.10 LLM] {msg}")))
         threading.Thread(target=work, daemon=True).start()
 
     def refresh_models(self):
@@ -271,9 +285,10 @@ class LLMSettingsPanel:
                     if prov == self.prov:
                         self.c_model.configure(values=ordered)
                     self.v_status.set(f"模型列表已更新：{len(ordered)} 个")
-                self.root.after(0, apply)
+                self._post(apply)
             except Exception as exc:
-                self.root.after(0, lambda: self.v_status.set(f"读取模型列表失败：{str(exc)[:160]}"))
+                err = str(exc)[:160]                # V4.13.2: `exc` is gone when the lambda runs (NameError before)
+                self._post(lambda: self.v_status.set(f"读取模型列表失败：{err}"))
         threading.Thread(target=work, daemon=True).start()
 
     def env(self) -> dict:

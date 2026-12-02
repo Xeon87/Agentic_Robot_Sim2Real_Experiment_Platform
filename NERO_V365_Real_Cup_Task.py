@@ -782,7 +782,10 @@ class RealIO:
             # that slips out lets the position-controlled fingers close on to ~0; a soft object - a paper cup - may
             # be squeezed a few mm more under the held force without being lost)
             cg = lc.get("gap_mm")
-            lost_below = None if cg is None else max(1.5, min(0.5 * float(cg), float(cg) - 3.0))
+            # V4.13.2 THIN-WALL HOLD (user real run 2026-12-02 11:39): a 2 mm cup wall pinched at a 1.79 mm gap read
+            # as "lost" at < 1.5 mm after the lift (0.3 mm more squeeze) and the cup was let go in the air.  Lost =
+            # the fingers closed on to ~0 (< 0.6 mm; empty closed reads ~0.15 mm) or by half of a wider clamp gap
+            lost_below = None if cg is None else max(0.6, min(0.5 * float(cg), float(cg) - 3.0))
             still = bool(held and gap is not None and lost_below is not None and float(gap) >= lost_below)
             return {"opening_mm": gap, "gap_mm": gap, "hold_active": still, "held": still,
                     "contact_left": still, "contact_right": still, "force_mode": held,
@@ -1261,6 +1264,8 @@ class RealIO:
             out["heightmap"], out["relations"], out["heightmap_stats"] = hm, rel, hm_stats
         self.last_perception, self.last_cam = out, cam
         self._table_check(out, cam)
+        self._calib_check(out)                            # V4.13.2 (warning only)
+        self._save_topview(out, cam, tag)
         dt = time.perf_counter() - t_p
         self.perc_times.append(dt)
         txt = " ".join(f"{d['det_id']}@({d['center_xyz_m'][0]:+.3f},{d['center_xyz_m'][1]:+.3f}) h{d['height_mm']:.0f}"
@@ -1274,8 +1279,10 @@ class RealIO:
         return out
 
     def reset_object_memory(self):
-        """V4.13: a new task starts with fresh object ids"""
+        """V4.13: a new task starts with fresh object ids (V4.13.2: and a fresh calibration median)"""
         self._gp_ids = {}
+        self._calib_hist = []
+        self._calib_warned = None
 
     def _general_heightmap(self, cam, depths, dets, masks, zt):
         """V4.13 REAL HEIGHT MAP: fused depth + masks -> G49 height map; each det gets the measured descriptor
@@ -1296,11 +1303,24 @@ class RealIO:
         okm = [m if m is not None else np.zeros(np.asarray(depth).shape[:2], bool) for m in masks]
         hm, pts, stats = RHM.build(depth, dict(cam["K"]), np.asarray(cam["T_base_cam"], float), okm, names, zt,
                                    bounds=RHM.bounds_with_fence(cam.get("fence_poly")),
-                                   joint_origins=origins, robot_boxes=boxes)
+                                   joint_origins=origins, robot_boxes=boxes,
+                                   fence_poly=cam.get("fence_poly"))          # V4.13.2 fence / base / arm-leak crop
         side = RHM.side_fn_from_points(pts, np.asarray(cam["T_base_cam"], float)[:3, 3][:2])
-        descs, painted = [], []
+        descs, painted, clipped = [], [], []
         for d in dets:
             g = G49.describe(hm, d["det_id"], zt, side)
+            why = RHM.footprint_suspect(g, d["center_xyz_m"], d.get("size_mm")) if g is not None else None
+            if why:                                       # V4.13.2 FOOTPRINT CLIP
+                extra = f"unidentified_{len(stats.get('unidentified') or []) + 1}"
+                while extra in hm.names:
+                    extra += "b"
+                n_cl = RHM.clip_footprint(hm, d["det_id"], d["center_xyz_m"][:2], d.get("size_mm"), extra)
+                if n_cl:
+                    stats.setdefault("unidentified", []).append(extra)
+                    clipped.append(d["det_id"])
+                    self.emit(f"[WARN] [V4.13.2 REAL HEIGHT MAP] {d['det_id']} 的深度轮廓和检测框对不上（{why}）→ "
+                              f"超出检测框的 {n_cl} 格分出去，当作未识别障碍 {extra}")
+                    g = G49.describe(hm, d["det_id"], zt, side)
             cov = RHM.depth_coverage(hm, d["det_id"], d.get("size_mm"))
             if g is None or (cov is not None and cov < RHM.MIN_DEPTH_COVERAGE):
                 # seen by YOLOE, too few depth cells (holes on dark / shiny / transparent objects): the detection box
@@ -1341,6 +1361,7 @@ class RealIO:
             g["det_id"], g["kind"] = g["object_id"], "unidentified"
             dets.append(g)
         stats["box_fallback"] = painted
+        stats["footprint_clipped"] = clipped
         if stats.get("masks_wrong_size"):
             self.emit(f"[WARN] [V4.13 REAL HEIGHT MAP] 掩膜和深度图尺寸不一致（{', '.join(stats['masks_wrong_size'])}）："
                       "这些物体只能用检测框，深度图和彩色图要对齐")
@@ -1349,11 +1370,65 @@ class RealIO:
             self.emit(f"[WARN] [V4.13 REAL HEIGHT MAP] 相机看到的桌面相对机械臂基座倾斜 {tp['tilt_deg']:.2f}°"
                       f"（中心偏 {tp.get('offset_mm_at_center')} mm）：手眼标定或桌面 z 可能有偏差，高度已按局部桌面计算")
         rel = G49.relations([g for _d, g in descs] + unid)
+        if stats.get("robot_leak_points") or stats.get("near_base_points") or stats.get("outside_fence_points"):
+            self.emit(f"[INFO] [V4.13.2 REAL HEIGHT MAP] 不当障碍的高点：围栏外 {stats.get('outside_fence_points', 0)}，"
+                      f"基座 15 cm 内 {stats.get('near_base_points', 0)}，机械臂掩膜外 "
+                      f"{stats.get('robot_leak_margin_mm')} mm 内（手眼误差漏出的机械臂点）{stats.get('robot_leak_points', 0)}")
         self.emit(f"[INFO] [V4.13 REAL HEIGHT MAP] 桌面倾斜 {tp.get('tilt_deg', '-')}°，{stats['points']} 点，去掉机械臂 {stats['robot_points_removed']}，"
                   f"看不到的格子 {stats['cells_unseen']}，未识别障碍 {len(unid)}，飞点去掉 {stats.get('flying_pixels_removed', 0)} 像素"
                   f" / 边缘碎片 {stats.get('edge_specks_dropped', 0)} 片"
                   + (f"，用检测框代替：{', '.join(painted)}" if painted else ""))
         return hm, rel, stats
+
+    def _calib_check(self, out):
+        """V4.13.2 CALIBRATION CHECK (warning only, never blocks): median over the looks of this task of the table
+        tilt seen by the camera and the table offset vs the fence z_table; the estimated position error at the
+        objects goes into the perception result (and the failure facts)"""
+        st = out.get("heightmap_stats") or {}
+        tp = st.get("table_plane") or {}
+        if tp.get("tilt_deg") is None and getattr(self, "table_offset_mm", None) is None:
+            return None
+        hist = self.__dict__.setdefault("_calib_hist", [])
+        hist.append((tp.get("tilt_deg"), getattr(self, "table_offset_mm", None)))
+        del hist[:-7]
+        tilts = [float(a) for a, _b in hist if a is not None]
+        offs = [float(b) for _a, b in hist if b is not None]
+        tilt = float(np.median(tilts)) if tilts else None
+        off = float(np.median(offs)) if offs else None
+        xy_mm = None if tilt is None else round(800.0 * math.tan(math.radians(tilt)), 1)
+        chk = {"table_tilt_deg_median": None if tilt is None else round(tilt, 2),
+               "table_offset_mm_median": None if off is None else round(off, 1), "looks": len(hist),
+               "est_position_error_mm": xy_mm,
+               "basis": "the table seen by the fixed camera vs the robot base frame (hand-eye calibration); about "
+                        "0.8 m camera range assumed; a warning only"}
+        bad = (xy_mm is not None and xy_mm > 8.0) or (off is not None and abs(off) > 8.0)
+        chk["status"] = "check_calibration" if bad else "ok"
+        worst = max(xy_mm or 0.0, abs(off or 0.0))
+        last = self.__dict__.get("_calib_warned")
+        if bad and (last is None or worst > last + 5.0):      # once per task, again only when 5 mm worse
+            self._calib_warned = worst
+            self.emit(f"[WARN] [V4.13.2 CALIB] 标定提醒（不拦截）：{len(hist)} 次识别的中位数 桌面倾斜 {tilt}°、桌面偏 {off} mm → "
+                      f"物体位置可能偏约 {xy_mm} mm、高度偏约 {off} mm。抓不准时先在 Camera调试页复核手眼标定")
+        out["calibration_check"] = chk
+        return chk
+
+    def _save_topview(self, out, cam, tag):
+        """V4.13.2 TOP VIEW: the height map with object ids, one image per look, into the task record folder"""
+        d = getattr(self, "topview_dir", None)
+        hm = out.get("heightmap")
+        if not d or hm is None:
+            return None
+        try:
+            import NERO_V413_Real_HeightMap as RHM
+            n = self.__dict__.setdefault("_topview_n", [0])
+            n[0] += 1
+            safe = "".join(ch if ch.isalnum() else "_" for ch in str(tag))[:40]
+            path = os.path.join(d, f"look_{n[0]:02d}_{safe}_top.png")
+            return RHM.render_topview(hm, path, fence_poly=(cam or {}).get("fence_poly"),
+                                      title=f"look {n[0]} {tag} | table z {out.get('table_z_m')} m")
+        except Exception as exc:
+            self.emit(f"[WARN] [V4.13.2 TOP VIEW] 俯视图没保存：{exc}")
+            return None
 
     def _table_check(self, res, cam):
         """V3.74 TABLE OFFSET CHECK: the table plane fitted next to the cups vs the safety fence z_table.  A large
@@ -4029,6 +4104,15 @@ class CameraMonitorMirror:
             pass
 
 
+def _tk_messagebox():
+    """V4.13.2 REAL LLM MENU: tkinter.messagebox for the key delete confirmation (None without a display)"""
+    try:
+        import tkinter.messagebox as mb
+        return mb
+    except Exception:
+        return None
+
+
 class RealCupTaskTabUI:
     """「Agentic实机任务」 tab (V3.65; V4.6.1 renamed from 「NERO实机任务」): live fixed / wrist camera monitors + SO-101 gripper + skill / parameters of the
     stack_cups_so101 simulation + LLM agent + run modes.  Worker threads never touch Tk (queue + after loop)."""
@@ -4264,33 +4348,51 @@ class RealCupTaskTabUI:
         # -- agent
         af = ttk.LabelFrame(right, text="Agent（与仿真 NERO SimAgent 同一套叠杯子工具契约）")
         af.pack(fill="x", pady=(6, 0))
+        # V4.13.2 REAL LLM MENU: the same LLM panel as the simulation page (every provider, the provider's own model
+        # list, 「刷新模型列表」, key check / system keyring); the old row had OpenAI's models only and no refresh
+        self.llm_panel = None
         try:
-            import NERO_V2_7_1_Agent as AG
-            provs = {p: (AG.LLM_PROVIDERS.get(p) or {}).get("label", p) for p in ("openai", "deepseek", "kimi")}
-            models = list((AG.LLM_PROVIDERS.get("openai") or {}).get("models") or [AG.DEFAULT_MODEL])
-        except Exception:
-            provs, models = {"openai": "OpenAI"}, ["gpt-6.1-sol"]
-        self.provs = provs
-        a0 = ttk.Frame(af)
-        a0.pack(fill="x", padx=4, pady=2)
-        self.v_prov = tk.StringVar(value=provs.get(self.st.get("provider", "openai"), "OpenAI"))
-        self.v_model = tk.StringVar(value=self.st.get("model") or models[0])
-        self.v_key = tk.StringVar(value="")
-        self.v_effort = tk.StringVar(value=self.st.get("effort", "low"))
-        self.v_steps = tk.StringVar(value=str(self.st.get("max_steps", 30)))
-        ttk.Label(a0, text="Provider").pack(side="left")
-        ttk.Combobox(a0, textvariable=self.v_prov, values=list(provs.values()), width=14, state="readonly").pack(side="left")
-        ttk.Label(a0, text=" Model").pack(side="left")
-        ttk.Combobox(a0, textvariable=self.v_model, values=models, width=18).pack(side="left")
-        ttk.Label(a0, text=" Reasoning").pack(side="left")
-        ttk.Combobox(a0, textvariable=self.v_effort, values=("none", "low", "medium", "high"), width=7,
-                     state="readonly").pack(side="left")
-        ttk.Label(a0, text=" Max steps").pack(side="left")
-        ttk.Spinbox(a0, from_=10, to=60, textvariable=self.v_steps, width=4).pack(side="left")
-        a1 = ttk.Frame(af)
-        a1.pack(fill="x", padx=4, pady=2)
-        ttk.Label(a1, text="API key（空 = 环境变量）").pack(side="left")
-        ttk.Entry(a1, textvariable=self.v_key, show="*", width=40).pack(side="left", padx=2)
+            import NERO_V410_Console_Sim as CS410
+            self.llm_panel = CS410.LLMSettingsPanel(
+                tk, ttk, af, af, log=self._log, messagebox=_tk_messagebox(),
+                title="LLM 设置（实机任务用；运行时读取当前选择）", dry_run=False, steps_max=100, ui=self._ui,
+                init={"provider": self.st.get("provider", "openai"), "model": self.st.get("model"),
+                      "effort": self.st.get("effort", "low"), "max_steps": self.st.get("max_steps", 30)})
+            self.llm_panel.frame.pack(fill="x", padx=4, pady=2)
+            lp = self.llm_panel
+            self.provs = lp.labels
+            self.v_prov, self.v_model, self.v_key = lp.v_prov, lp.v_model, lp.v_key
+            self.v_effort, self.v_steps = lp.v_effort, lp.v_steps
+        except Exception as exc:                         # fallback: the V4.13.1 row (never leave the page without it)
+            self._log(f"[WARN] [V4.13.2 LLM] LLM 设置面板没建成（{type(exc).__name__}: {exc}），用简易设置")
+            try:
+                import NERO_V2_7_1_Agent as AG
+                provs = {p: (AG.LLM_PROVIDERS.get(p) or {}).get("label", p) for p in AG.LLM_PROVIDERS}
+                models = list((AG.LLM_PROVIDERS.get("openai") or {}).get("models") or [AG.DEFAULT_MODEL])
+            except Exception:
+                provs, models = {"openai": "OpenAI"}, ["gpt-6.1-sol"]
+            self.provs = provs
+            a0 = ttk.Frame(af)
+            a0.pack(fill="x", padx=4, pady=2)
+            self.v_prov = tk.StringVar(value=provs.get(self.st.get("provider", "openai"), "OpenAI"))
+            self.v_model = tk.StringVar(value=self.st.get("model") or models[0])
+            self.v_key = tk.StringVar(value="")
+            self.v_effort = tk.StringVar(value=self.st.get("effort", "low"))
+            self.v_steps = tk.StringVar(value=str(self.st.get("max_steps", 30)))
+            ttk.Label(a0, text="Provider").pack(side="left")
+            ttk.Combobox(a0, textvariable=self.v_prov, values=list(provs.values()), width=14,
+                         state="readonly").pack(side="left")
+            ttk.Label(a0, text=" Model").pack(side="left")
+            ttk.Combobox(a0, textvariable=self.v_model, values=models, width=18).pack(side="left")
+            ttk.Label(a0, text=" Reasoning").pack(side="left")
+            ttk.Combobox(a0, textvariable=self.v_effort, values=("none", "low", "medium", "high"), width=7,
+                         state="readonly").pack(side="left")
+            ttk.Label(a0, text=" Max steps").pack(side="left")
+            ttk.Spinbox(a0, from_=10, to=100, textvariable=self.v_steps, width=4).pack(side="left")
+            a1 = ttk.Frame(af)
+            a1.pack(fill="x", padx=4, pady=2)
+            ttk.Label(a1, text="API key（空 = 环境变量）").pack(side="left")
+            ttk.Entry(a1, textvariable=self.v_key, show="*", width=40).pack(side="left", padx=2)
         a2 = ttk.Frame(af)
         a2.pack(fill="x", padx=4, pady=2)
         ttk.Label(a2, text="任务").pack(side="left")
@@ -4336,6 +4438,7 @@ class RealCupTaskTabUI:
         bb = ttk.Frame(right)
         bb.pack(side="bottom", fill="x")
         ttk.Button(bb, text="Copy Log", command=self.copy_log).pack(side="right")
+        ttk.Button(bb, text="Clear Log", command=self.clear_log).pack(side="right", padx=(0, 4))   # V4.13.2 CLEAR LOG
         lf = ttk.Frame(right)
         lf.pack(fill="both", expand=True, pady=(6, 0))
         self.txt = tk.Text(lf, height=12, wrap="word", font=("TkFixedFont", 9))
@@ -5145,6 +5248,7 @@ class RealCupTaskTabUI:
             except Exception as exc:
                 self._log(f"[WARN] [V3.68 TASK RECORD] 记录文件夹建不了：{exc}")
             out, err = {"ok": False}, None
+            io.topview_dir = rec.folder if rec is not None else None      # V4.13.2 TOP VIEW per look
             vid = None
             if rec is not None and record_video:          # V3.69 TASK VIDEO
                 try:
@@ -5290,6 +5394,16 @@ class RealCupTaskTabUI:
             self.txt.clipboard_clear()
             self.txt.clipboard_append(t)
             self._log("[OK] [V4.6.2 UI] 日志已复制到剪贴板")
+        except Exception:
+            pass
+
+    def clear_log(self):
+        """V4.13.2 CLEAR LOG: empty this page's log box (the task records and logs/ files keep everything)"""
+        try:
+            st = str(self.txt.cget("state"))
+            self.txt.configure(state="normal")
+            self.txt.delete("1.0", "end")
+            self.txt.configure(state=st)
         except Exception:
             pass
 
