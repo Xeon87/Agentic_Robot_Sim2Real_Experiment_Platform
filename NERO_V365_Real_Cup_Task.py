@@ -403,6 +403,7 @@ class RealIO:
         self.vision = None                             # V3.74 LLM VISION REVIEW (NERO_V374_Vision_Review.VisionReviewer)
         self.table_offset_mm = None                    # V3.74 TABLE OFFSET CHECK: fitted table - fence z_table
         self._table_warned = False
+        CK.STOP_HOOK.update(fn=self.stop_ev.is_set, exc=StopRequested)   # V4.13.3: every IK search sees the stop
 
     # -- basics
     def emit(self, s):
@@ -1523,6 +1524,14 @@ EGG_OFFCENTRE_TOL_MM = 8.0        # clamped tip gap < egg width - this -> grippe
 SLOT_WRIST_MAX_MM = 30.0
 SLOT_LOOK_POSES = ((0.0, 0.0, 0.14), (0.0, 0.0, 0.18), (0.025, 0.0, 0.16), (-0.025, 0.0, 0.16),
                    (0.0, 0.025, 0.16), (0.0, -0.025, 0.16))
+# V4.13.3 EGG PLAN SPEED (live demo 2026-12-02 14:30: 60 s per plan, 250 s once): every (pitch, yaw) candidate of
+# every slot asked the cuRobo server first (one RPC, up to 0.65 s) - ~170 refused candidates per slot.  The same
+# layout plans in 1.5 s with FastIK alone.  Now: FastIK first for every candidate; cuRobo only for candidates FastIK
+# cannot solve, within a small time budget per plan; the insertion that worked last is tried first; a hard cap on
+# the whole plan (the stop button ends it at once anyway).
+EGG_CUROBO_BUDGET_S = 6.0
+EGG_PLAN_BUDGET_S = 40.0
+_EGG_LAST_PLACE = {}              # profile name -> (pitch_deg, place yaw relative to the slot direction)
 EGG_PITCH_ORDER = (-90.0, 90.0, -85.0, 85.0, -80.0, 80.0, -75.0, 75.0, -70.0, 70.0, -65.0)
 
 
@@ -2274,6 +2283,11 @@ class RealEggSkills:
             pitch_order = tuple(p for p in EGG_PITCH_ORDER if p < 0) if float(egg_in_G[0]) >= 0 else \
                 tuple(p for p in EGG_PITCH_ORDER if p > 0)
         yaw_order = (150.0, 180.0, 135.0, 120.0) if float(p_slot[1]) >= 0.0 else (-150.0, 180.0, -135.0, -120.0)
+        last = _EGG_LAST_PLACE.get(getattr(self.prof, "name", ""))      # V4.13.3: the insertion that worked last first
+        if last is not None:
+            if last[0] in pitch_order:
+                pitch_order = (last[0],) + tuple(p for p in pitch_order if p != last[0])
+            yaw_order = (float(last[1]),) + tuple(y for y in yaw_order if abs(y - float(last[1])) > 1e-6)
         # V4.6.8 FILL CARTON: eggs already standing next to this slot -> the jaws must not point at them
         occ_xy = self._occupied_xy(exclude=slot)
         if occ_xy:
@@ -2350,18 +2364,39 @@ class RealEggSkills:
                         _rej(pitch_deg, "tool", (dz_tm, part_tm))
                         continue
                 p_above = p_rel + np.array([0.0, 0.0, 0.065])
-                cu_q_above = None
-                try:
-                    import NERO_V487_CuRobo_IK as C487
-                    cu_q_above, _ = C487.solve_pose(self._fast, q_from, p_above, R_rel)
-                except Exception:
-                    cu_q_above = None
-                trial_seeds = ([("curobo", cu_q_above)] if cu_q_above is not None else []) + [("fast_ik_45seeds", sd) for sd in seeds]
-                for solver_tag, sd in trial_seeds:
+                st_ = self.__dict__.setdefault("_egg_ik_stats", {"fast_s": 0.0, "fast": 0, "cu_s": 0.0, "cu": 0,
+                                                                  "cu_skipped": 0})
+
+                def _cu_seed(q_from=q_from, p_above=p_above, R_rel=R_rel, st_=st_):
+                    # V4.13.3: cuRobo only after FastIK failed here, and only within EGG_CUROBO_BUDGET_S per plan
+                    if st_["cu_s"] >= EGG_CUROBO_BUDGET_S:
+                        st_["cu_skipped"] += 1
+                        return []
+                    t_c = time.time()
+                    try:
+                        import NERO_V487_CuRobo_IK as C487
+                        q_c, why_c = C487.solve_pose(self._fast, q_from, p_above, R_rel)
+                    except Exception as exc_c:
+                        if self.CK.is_stop_exc(exc_c):
+                            raise
+                        q_c, why_c = None, "error"
+                    if why_c != "curobo_unavailable":
+                        st_["cu_s"] += time.time() - t_c
+                        st_["cu"] += 1
+                    return [("curobo", q_c)] if q_c is not None else []
+                trial_seeds = [("fast_ik_45seeds", sd) for sd in seeds] + [("curobo_lazy", None)]
+                while trial_seeds:
+                    solver_tag, sd = trial_seeds.pop(0)
+                    if solver_tag == "curobo_lazy":
+                        trial_seeds = _cu_seed()
+                        continue
                     if solver_tag == "curobo":
                         q_above = list(sd)
                     else:
+                        t_f = time.time()
                         r1 = self._fast.ik([sd], p_above, R_rel, iters=30)
+                        st_["fast_s"] += time.time() - t_f
+                        st_["fast"] += 1
                         if not r1 or r1[0] is None:
                             _rej(pitch_deg, "ik")
                             continue
@@ -2377,12 +2412,18 @@ class RealEggSkills:
                     chk = self.CK.check_joint_path([q_from, q_above, q_rel], jump_deg=1e9)
                     if not chk.get("ok"):
                         _rej(pitch_deg, "joint")
+                        if solver_tag != "curobo" and ("curobo_lazy", None) in trial_seeds:
+                            trial_seeds = [("curobo_lazy", None)]      # V4.13.3: cuRobo may find another branch
+                            continue
                         break  # Same-branch wrist limit reached at this (pitch, yaw); move to next yaw/pitch immediately
                     line_ins = self._line_qs(q_above, p_above, p_rel, R_rel)   # V4.5: the executed straight line
                     chk_line = (self.CK.check_joint_path(line_ins, margin_deg=self.CK.PATH_MARGIN_DEG + PLAN_MARGIN_HEADROOM_DEG)
                                 if line_ins else {"ok": False})
                     if not chk_line.get("ok"):
                         _rej(pitch_deg, "joint")
+                        if solver_tag != "curobo" and ("curobo_lazy", None) in trial_seeds:
+                            trial_seeds = [("curobo_lazy", None)]
+                            continue
                         break
                     q_rel = list(line_ins[-1])
                     chk = dict(chk, min_margin_deg=min(float(chk.get("min_margin_deg", 99.0)),
@@ -2549,19 +2590,36 @@ class RealEggSkills:
             need = self.AG.egg_offset_needed_mm(pz, cb)
             offsets = [need] + ([self.AG.EGG_OFFSET_MM] if need < self.AG.EGG_OFFSET_MM - 0.5 else [])
         best, transit_why = None, None
+        self._egg_plan_t0 = time.time()                                # V4.13.3 EGG PLAN SPEED
+        self._egg_ik_stats = {"fast_s": 0.0, "fast": 0, "cu_s": 0.0, "cu": 0, "cu_skipped": 0}
+        self._egg_plan_timed_out = False
         for i_off, off in enumerate(offsets):
+            if time.time() - self._egg_plan_t0 > EGG_PLAN_BUDGET_S:
+                self._egg_plan_timed_out = True
+                break
             self._egg_offset_cur = off
             best, transit_why, g_cands = self._plan_egg_pair(egg, zt, q_seed, half_len, source_egg, target_slot,
                                                              zt_src)
             if best is not None or not g_cands or i_off == len(offsets) - 1:
                 break
             self.io.emit(f"[INFO] [V4.8.4 EGG PLAN] 夹蛋位置离蛋心 {off:.0f} mm 时放不进去 → 改回 {self.AG.EGG_OFFSET_MM:.0f} mm 再试")
+        st_ = self._egg_ik_stats
+        dt_plan = time.time() - self._egg_plan_t0
+        self.io.emit(f"[INFO] [V4.13.3 EGG PLAN] 规划用时 {dt_plan:.1f} s · FastIK {st_['fast']} 次 {st_['fast_s']:.1f} s · "
+                     f"cuRobo {st_['cu']} 次 {st_['cu_s']:.1f} s"
+                     + (f"（预算 {EGG_CUROBO_BUDGET_S:.0f} s 用完后跳过 {st_['cu_skipped']} 次）" if st_["cu_skipped"] else ""))
         if not g_cands:
             return self._res("plan_egg_place", False, {"detail": getattr(self, "_last_grasp_reject", None)},
                              reason="GRASP_IK_NO_SOLUTION", nxt=["observe_scene"])
         if best is None:
-            return self._res("plan_egg_place", False, {"detail": transit_why} if transit_why else None,
-                             reason="IK_NO_SOLUTION", nxt=["observe_scene"])
+            hint = self._carton_hint()
+            self.io.emit(f"[FAIL] [V4.13.3 EGG PLAN] 没有可放的槽"
+                         + (f"（{EGG_PLAN_BUDGET_S:.0f} s 内没搜完）" if self._egg_plan_timed_out else "") + f"。{hint}")
+            v = {"detail": transit_why, "carton": hint, "plan_s": round(dt_plan, 1)}
+            return self._res("plan_egg_place", False, v,
+                             reason="PLAN_TIME_BUDGET" if self._egg_plan_timed_out else "IK_NO_SOLUTION",
+                             nxt=["observe_scene"])
+        _EGG_LAST_PLACE[getattr(self.prof, "name", "")] = (float(best["place_pitch_deg"]), float(best["place_yaw_deg"]))
         self.plan = best
         self.stage = "PLANNED"
         if self.agx:
@@ -2604,6 +2662,9 @@ class RealEggSkills:
         transit_why = None
         gc = g_cands[0]
         for cand_slot_id in slot_try_order:
+            if time.time() - getattr(self, "_egg_plan_t0", time.time()) > EGG_PLAN_BUDGET_S:   # V4.13.3
+                self._egg_plan_timed_out = True
+                break
             slot_obj = self.cam[cand_slot_id]
             s_cands = self._plan_slot_candidates(slot_obj, zt, gc["q_lift"], egg_in_G=gc["egg_in_G"], half_len_m=half_len)
             if not s_cands:
@@ -2657,6 +2718,17 @@ class RealEggSkills:
                 self.io.emit(f"[INFO] [V4.3 EGG PLAN] 原目标 {target_slot} 靠近底座内侧不可达 → 自动改选可达空槽 {cand_slot_id}")
             break
         return best, transit_why, g_cands
+
+    def _carton_hint(self):
+        """V4.13.3: where the carton is (for the user to move it) - distance from the base and the slots' spread"""
+        sl = [v for k, v in self.cam.items() if k.startswith("slot_") and v.get("rim") is not None]
+        if not sl:
+            return ""
+        xy = np.array([np.asarray(v["rim"], float)[:2] for v in sl])
+        c = xy.mean(axis=0)
+        r = np.hypot(xy[:, 0], xy[:, 1])
+        return (f"蛋托中心 ({c[0]:+.3f}, {c[1]:+.3f}) m，离基座 {float(np.hypot(*c)):.2f} m（各槽 {r.min():.2f}–{r.max():.2f} m）"
+                f"；离基座 0.285 m 以内的槽不放。把蛋托摆回之前成功过的位置 / 朝向再试")
 
     def _align_rotate(self, name, wp_pre, q_pre):
         r = self.io.move_joints(f"V4.3 egg pregrasp {name}", q_pre)
@@ -3766,9 +3838,32 @@ def make_skills(io, knobs=None, skill=None, log=None, scene="stack_cups"):
 
 
 def _record(sk, io, recorder):
-    """V3.68 REAL TASK RECORD: before / after images + step lines for every tool call"""
+    """V3.68 REAL TASK RECORD: before / after images + step lines for every tool call.
+    V4.13.3 STOP GUARD: no tool starts after the stop button, and a tool that ran into the stop ends the whole task
+    (live demo 14:30: Try harder took the user's STOPPED_BY_USER for a failed pick and re-observed / re-planned
+    60 s again, ten times in a row)"""
     if recorder is not None:
         recorder.wrap(sk, perception_fn=lambda: getattr(io, "last_perception", None))
+    _stop_guard(sk, io)
+    return sk
+
+
+def _stop_guard(sk, io):
+    ev = getattr(io, "stop_ev", None)
+    if ev is None or getattr(sk, "_v4133_stop_guard", False):
+        return sk
+    orig = sk.run_tool
+
+    def run_tool(name, args=None):
+        if ev.is_set():
+            raise StopRequested(f"stopped by the user (before {name})")
+        r = orig(name, args)
+        if ev.is_set():
+            io.emit(f"[WARN] [V4.13.3 STOP] 已按停止：{name} 之后任务立即结束（不重试、不再运动）")
+            raise StopRequested(f"stopped by the user (during {name})")
+        return r
+    sk.run_tool = run_tool
+    sk._v4133_stop_guard = True
     return sk
 
 
@@ -5066,7 +5161,7 @@ class RealCupTaskTabUI:
                 self.pipe.cancel_move()
         except Exception:
             pass
-        self._log("[WARN] [V3.65 REAL] 停止：当前运动已取消，任务在下一步前结束（紧急情况请按急停）")
+        self._log("[WARN] [V3.65 REAL] 停止：当前运动已取消，规划 / LLM 等待也立即中断，任务结束（紧急情况请按急停）")
 
     def preflight_warnings(self, mode):
         """V4.8.2: things that do not block but the user should know before a run (new gripper / new room)"""

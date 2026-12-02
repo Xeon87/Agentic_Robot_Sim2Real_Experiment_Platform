@@ -71,8 +71,10 @@ class TestV487(unittest.TestCase):
         res = sk.plan_egg_place(source_egg="egg_1", target_slot="slot_1")
         self.assertTrue(res.get("ok"), res)
         pv = res.get("physical_verification") or {}
-        self.assertEqual(pv.get("ik_solver"), "curobo")
-        self.assertEqual(sk.plan.get("ik_solver"), "curobo")
+        # V4.13.3 FASTIK FIRST: cuRobo is the fallback for candidates FastIK cannot solve (the grasp chain still asks
+        # it first); the reported solver is the one that produced the chosen plan
+        self.assertIn(pv.get("ik_solver"), ("curobo", "fast_ik_45seeds"))
+        self.assertIn(sk.plan.get("ik_solver"), ("curobo", "fast_ik_45seeds"))
         self.assertGreater(len(curobo_calls), 0)
 
         # Also verify CupSkills.ik_chain uses cuRobo for non-'~' poses when available
@@ -83,6 +85,15 @@ class TestV487(unittest.TestCase):
         R_target = T0[:3, :3].tolist()
         r_cup = CK.ik_chain([("pre", p_target, R_target)], q_start=q0)
         self.assertTrue(r_cup.get("ok"), r_cup)
+        self.assertEqual(len(curobo_calls), 0)          # V4.13.3: FastIK solved it - no cuRobo request
+        real_ik = CK._IK["t"]
+        try:                                             # FastIK without a solution -> cuRobo is asked
+            CK._IK["t"] = (real_ik[0], real_ik[1], real_ik[2], lambda *a, **k: (None, 1.0, 1.0))
+            CK.ik_stats_reset()
+            r_cu = CK.ik_chain([("pre", p_target, R_target)], q_start=q0)
+        finally:
+            CK._IK["t"] = real_ik
+        self.assertTrue(r_cu.get("ok"), r_cu)
         self.assertGreater(len(curobo_calls), 0)
 
     def test_v2_fallback_to_45seed_fast_ik_when_curobo_unavailable(self):
@@ -162,7 +173,7 @@ class TestV487(unittest.TestCase):
     def test_v5_versions_and_frozen_hashes(self):
         with open(os.path.join(HERE, "VERSION"), encoding="utf-8") as f:
             v = f.read().strip()
-        self.assertIn(v, ("V4.8.7", "V4.8.8", "V4.8.9", "V4.8.9", "V4.8.10", "V4.8.11", "V4.9", "V4.9.1", "V4.9.2", "V4.9.3", "V4.10", "V4.10.1", "V4.10.2", "V4.10.3", "V4.11", "V4.11.1", "V4.11.2", "V4.11.3", "V4.12", "V4.13", "V4.13.1", "V4.13.2")); self.assertEqual((v, C.VERSION, RR.VERSION), (v, v, v))
+        self.assertIn(v, ("V4.8.7", "V4.8.8", "V4.8.9", "V4.8.9", "V4.8.10", "V4.8.11", "V4.9", "V4.9.1", "V4.9.2", "V4.9.3", "V4.10", "V4.10.1", "V4.10.2", "V4.10.3", "V4.11", "V4.11.1", "V4.11.2", "V4.11.3", "V4.12", "V4.13", "V4.13.1", "V4.13.2", "V4.13.3")); self.assertEqual((v, C.VERSION, RR.VERSION), (v, v, v))
         self.assertEqual(C.MARKER_V487, "V4.8.7 CUROBO REAL IK + SMOLVLA VRAM RELEASE")
         self.assertEqual(C487.MARKER, "V4.8.7 CUROBO REAL IK + SMOLVLA VRAM RELEASE")
 

@@ -303,13 +303,13 @@ class V413(unittest.TestCase):
         import NERO_V411_Sim_DOE as D
         import NERO_V489_General_Pick_Place as GP
         for v in (C.VERSION, D.VERSION, GP.VERSION):
-            self.assertIn(v, ("V4.13", "V4.13.1", "V4.13.2"))
+            self.assertIn(v, ("V4.13", "V4.13.1", "V4.13.2", "V4.13.3"))
         with open(os.path.join(HERE, "VERSION")) as f:
-            self.assertIn(f.read().strip(), ("V4.13", "V4.13.1", "V4.13.2"))
+            self.assertIn(f.read().strip(), ("V4.13", "V4.13.1", "V4.13.2", "V4.13.3"))
         self.assertIn("FLYING PIXELS", GP.MARKER_V4131)
         self.assertIn("SIM2REAL", GP.MARKER_V413)
         import NERO_V413_Real_HeightMap as RHM
-        self.assertIn(RHM.VERSION, ("V4.13", "V4.13.1", "V4.13.2"))
+        self.assertIn(RHM.VERSION, ("V4.13", "V4.13.1", "V4.13.2", "V4.13.3"))
 
     def test_r7_real_page(self):
         import NERO_V365_Real_Cup_Task as RT

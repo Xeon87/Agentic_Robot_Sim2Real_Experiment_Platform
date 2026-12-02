@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "V4.13.2"
+VERSION = "V4.13.3"
 MARKER = "V4.13 REAL HEIGHT MAP"
 RES_M = 0.003
 STRIDE_PX = 2

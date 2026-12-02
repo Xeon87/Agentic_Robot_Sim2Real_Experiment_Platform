@@ -1,7 +1,7 @@
-# NERO 项目开发与交接文档（V4.13.2 · 交接版）
+# NERO 项目开发与交接文档（V4.13.3 · 交接版）
 
 > 本文件放在仓库根目录，名为 `AGENTS.md`（Codex 和其他开发 Agent 会自动读取）。
-> 更新时间：2026-12-02。当前交付版本：**V4.13.2**（实机通用 pick & place 用 H1 V1 + 实机高度图；H1 V2 = V4.12 仍在代码里，用 `NERO_H1_PROFILE=V2` 选；只给 LLM 测量事实，见 H8）。V4.8.6–V4.8.11 是用户在别的开发会话里做的，本文件按它们的 CHANGELOG 补录（第二部分第 0 节）。仓库：`Xeon87/Agentic_Robot_Sim2Real_Experiment_Platform`，开发分支 `claude/charming-euler-eoqyme`。
+> 更新时间：2026-12-02。当前交付版本：**V4.13.3**（实机通用 pick & place 用 H1 V1 + 实机高度图；H1 V2 = V4.12 仍在代码里，用 `NERO_H1_PROFILE=V2` 选；只给 LLM 测量事实，见 H8）。V4.8.6–V4.8.11 是用户在别的开发会话里做的，本文件按它们的 CHANGELOG 补录（第二部分第 0 节）。仓库：`Xeon87/Agentic_Robot_Sim2Real_Experiment_Platform`，开发分支 `claude/charming-euler-eoqyme`。
 > “用户”指项目所有者 Jimmy。文件分两部分：
 > - **第一部分**：交接速览，给接手工程师先读，约 15 分钟。
 > - **第二部分**：详细规则、不变量和逐版本记录。原文档持续追加，第 1、2、4 节仍然有效。
@@ -411,6 +411,10 @@ NERO 7 自由度机械臂（AgileX）+ MuJoCo 仿真 + GPT Agent 做“鸡蛋放
 
 - **V4.10.1（2026-11-17）**：用户 GUI 实测 V4.10：苹果进马克杯、遥控器放杯上成功；「遥控器插进马克杯」LLM 判断做不到（工具不能转被夹物体，仿真球铰也转不动）。用户：「改这两个点」。放置工具加 `pitch_change_deg`（夹爪绕两指连线转，物体跟着转；夹爪说明加 `held_object_turns_with_gripper`；球铰时如实拒绝）；孪生刚性夹持（weld）；孪生实测遥控器竖插马克杯成功，验证识别为 inside（杯口被挡时改用轮廓判断）。顺带发现并修了被夹物体椭圆模型漏掉长方形角的问题（改为椭圆 + 测到的轮廓）；修了 V4.10 桥接 `delay_ms` bug（日志 `not attached`）。
 
+- **V4.13.3（2026-12-02）**：用户现场演示鸡蛋任务卡死、按停止停不下来。停止钩子 `CK.STOP_HOOK` / `stop_point()`（FastArm.ik、ik_chain 里检查，RealIO 建立时挂上），`_stop_guard` 包住固定流程的每个工具，`CK.post_abortable` 让 LLM 请求可中断，叠杯子 `_run_tool` 不吞停止；鸡蛋槽位搜索和叠杯子 `ik_chain` 改成 FastIK 先、cuRobo 限时补充，记住上次成功的插法。
+  - **教训**：
+    - 「停止」要测每一条执行路径（固定流程 + Try harder、规划中、等 LLM），只测 LLM 循环不够；
+    - 每个失败候选都去问一次远程求解器，失败越多越慢，失败的情况恰恰是演示现场最常见的。
 - **V4.13.2（2026-12-02）**：用户 12-02 的三次实机运行（叠杯子 11:16 / 11:27，H1 11:39）+「按你前后两次提出的方案内容修改」+ 实机页 LLM 菜单 + Clear Log。详见 CHANGELOG。要点：
   - 叠杯子：YOLOE 类别名过滤（`is_cup_name`）；编号跟踪 60 mm 门限 + 全局最近配对 + 被挡源杯用 40 mm 内的遮挡检测 + 「不是杯子」记忆；> 2 杯 `TOO_MANY_CUPS`；`_plan_best_of` 三段各自的时间、`PLAN_TIME_BUDGET`（没判定）和搜完的 `GRASP_UNREACHABLE` 分开、IK 求解器统计；同一失败第 3 次直接返回 + 距基座距离。
   - H1：`RealIO.gripper_state` 的「掉了」门限 1.5 → 0.6 mm（2 mm 杯壁），`held_min_gap_mm` 1.0；抬起后读数说没夹着时重读、手指间还有东西就先放回再张开；高度图去掉围栏外 / 基座 15 cm 内 / 机械臂掩膜外一圈（3–7 cm，按倾斜）/ 机械臂旁 30 cm 以上的未掩膜高点；轮廓 > 1.3 倍检测框时切开；提示词去编号；LLM 物体列表只列 12 cm 内；宽度 / 壁厚事实；`preview_grasp` 单独额度；标定提醒（中位数，只提醒）；每次识别的俯视图。

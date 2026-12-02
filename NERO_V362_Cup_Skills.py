@@ -366,6 +366,7 @@ class FastArm:
         return T, Jm
 
     def ik(self, seeds, xyz, R_des, iters=80, tol_m=5e-4, tol_deg=1.0, w_rot=0.10):
+        stop_point()                                  # V4.13.3 STOP HOOK
         xyz, R_des = np.asarray(xyz, float), np.asarray(R_des, float)
         best = (None, 1e9, 1e9)
         for sd in seeds:
@@ -409,7 +410,50 @@ def _ik_tools():
 
 
 _IK = {}
+# V4.13.3 STOP HOOK (user live demo 2026-12-02 14:30: 「强行终止当前任务也慢吞吞的」): the planners search for up to
+# minutes without looking at the stop button.  The real IO installs a check here; every IK call (FastArm.ik,
+# ik_chain) raises the IO's stop exception once the user pressed stop, so a running search ends within one IK call
+STOP_HOOK = {"fn": None, "exc": None}
+
+
+class TaskStopped(Exception):
+    pass
+
+
+def stop_point():
+    f = STOP_HOOK.get("fn")
+    if f is not None and f():
+        raise (STOP_HOOK.get("exc") or TaskStopped)("stopped by the user")
+
+
+def post_abortable(agent, payload, api_key, stop_fns, poll_s=0.1):
+    """V4.13.3: the LLM request in a helper thread; the stop button ends the wait at once (the request itself can
+    take minutes with reasoning + network retries; it is abandoned, its answer is ignored)"""
+    box = {}
+
+    def work():
+        try:
+            box["r"] = agent._post_responses(payload, api_key)
+        except BaseException as exc:            # noqa: BLE001 - handed back to the caller
+            box["e"] = exc
+    th = threading.Thread(target=work, daemon=True, name="v4133_llm_request")
+    th.start()
+    while th.is_alive():
+        th.join(poll_s)
+        if any(f() for f in stop_fns):
+            raise (STOP_HOOK.get("exc") or TaskStopped)("stopped by the user (LLM request abandoned)")
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
+def is_stop_exc(exc) -> bool:
+    """the user's stop (never turned into a tool failure / retried)"""
+    e = STOP_HOOK.get("exc")
+    return isinstance(exc, TaskStopped) or (e is not None and isinstance(exc, e)) or \
+        type(exc).__name__ in ("StopRequested", "TaskStopped")
 # V4.13.2 IK SOLVER LOG: which solver answered and how long it took (reset + reported by the real best-of plan)
+CUROBO_PLAN_BUDGET_S = 5.0       # V4.13.3: cuRobo time per cup plan (FastIK first; reset with ik_stats_reset)
 IK_STATS = {"curobo_ok": 0, "curobo_fail": 0, "curobo_s": 0.0, "fast_ok": 0, "fast_fail": 0, "fast_s": 0.0}
 
 
@@ -432,6 +476,7 @@ def ik_chain(chain, q_start=None, start_first=True):
     U, J, T, pose_ik = _IK["t"]
     q_prev, worst, binding, qs = (list(q_start) if q_start else None), 1e9, "", []
     for name, p, R in chain:
+        stop_point()                                  # V4.13.3 STOP HOOK
         a1 = math.atan2(p[1], p[0])
         a1 = a1 + math.pi if a1 < 0 else a1 - math.pi
         generic = [[a1, j2, 0.0, j4, 0.0, j6, j7] for j2 in (0.2, 0.6) for j4 in (0.8, 1.6)
@@ -445,7 +490,13 @@ def ik_chain(chain, q_start=None, start_first=True):
         else:
             seeds = generic + ([q_prev] if q_prev else [])
         q, pe, re = None, 1e9, 1e9
-        if not name.startswith("~"):
+        # V4.13.3 FASTIK FIRST (live demo 2026-12-02: every refused candidate waited for a cuRobo RPC): FastIK
+        # (milliseconds) first; cuRobo only when FastIK has no solution, within CUROBO_PLAN_BUDGET_S per plan
+        t_fa = time.time()
+        q, pe, re = pose_ik(U, J, JOINT_LIMITS, seeds, T, [float(v) for v in p], np.asarray(R).tolist(), iters=60)
+        IK_STATS["fast_s"] += time.time() - t_fa
+        IK_STATS["fast_ok" if q is not None else "fast_fail"] += 1
+        if q is None and not name.startswith("~") and IK_STATS["curobo_s"] < CUROBO_PLAN_BUDGET_S:
             try:
                 import NERO_V487_CuRobo_IK as C487
                 t_cu = time.time()
@@ -455,13 +506,9 @@ def ik_chain(chain, q_start=None, start_first=True):
                     IK_STATS["curobo_ok" if q_cu is not None else "curobo_fail"] += 1
                 if q_cu is not None:
                     q, pe, re = q_cu, 0.0, 0.0
-            except Exception:
-                pass
-        if q is None:
-            t_fa = time.time()
-            q, pe, re = pose_ik(U, J, JOINT_LIMITS, seeds, T, [float(v) for v in p], np.asarray(R).tolist(), iters=60)
-            IK_STATS["fast_s"] += time.time() - t_fa
-            IK_STATS["fast_ok" if q is not None else "fast_fail"] += 1
+            except Exception as exc:
+                if is_stop_exc(exc):
+                    raise
         if q is None:
             return {"ok": False, "why": f"{name}: no 6-DoF IK (pos {pe * 1000:.1f} mm, rot {re:.1f} deg)",
                     "min_margin_deg": None, "binding": name, "q": qs}
@@ -1713,6 +1760,7 @@ class CupSkills:
             q_now = self.io.current_q()               # V3.63: plan from the robot's real joints (its IK branch)
         except Exception:
             q_now = None
+        ik_stats_reset()                              # V4.13.3: the cuRobo budget is per plan
         plan = None
         last = _LAST_ANGLES.get(self.prof.name) if self.prof.remember_angles else None
         if self.prof.plan_time_budget_s is not None:
@@ -2665,6 +2713,8 @@ class CupSkills:
         try:
             return fn(**(args or {}))
         except Exception as exc:
+            if is_stop_exc(exc):                      # V4.13.3: the user's stop ends the task, never a "failure"
+                raise
             return {"ok": False, "tool": name, "reason": "SKILL_EXCEPTION", "error": str(exc)[:400],
                     "recommended_next_actions": ["observe_scene", "stop_and_report"]}
 
@@ -2863,7 +2913,8 @@ def run_cup_task(agent, skills, task, model, api_key="", reasoning_effort="low",
             rounds += 1
             emit(f"[LLM REQUEST #{rounds}]")
             t_req = time.perf_counter()
-            resp = agent._post_responses(payload, api_key)
+            resp = post_abortable(agent, payload, api_key, [agent._stop_event.is_set] + (       # V4.13.3
+                [skills.io.stop_ev.is_set] if hasattr(getattr(skills, "io", None), "stop_ev") else []))
             agent._log_usage(resp, model)
             agent._last_response_id = resp.get("id")
             calls = agent._function_calls(resp)

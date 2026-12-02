@@ -554,7 +554,7 @@ class C_UI(unittest.TestCase):
         with open(os.path.join(HERE, "VERSION")) as f:
             v = f.read().strip()
         self.assertEqual((v, RR.VERSION), (C.VERSION, C.VERSION))
-        self.assertIn(v, ("V4.13.2",))
+        self.assertIn(v, ("V4.13.2", "V4.13.3"))
         self.assertEqual(GP.VERSION, v)
         self.assertEqual(RHM.VERSION, v)
         print(f"[C2] versions {v}")

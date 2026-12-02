@@ -94,9 +94,9 @@ class V412(unittest.TestCase):
         import NERO_V411_Sim_DOE as D
         import NERO_V489_General_Pick_Place as GP
         for v in (C.VERSION, D.VERSION, GP.VERSION):
-            self.assertIn(v, ("V4.12", "V4.13", "V4.13.1", "V4.13.2"))
+            self.assertIn(v, ("V4.12", "V4.13", "V4.13.1", "V4.13.2", "V4.13.3"))
         with open(os.path.join(HERE, "VERSION")) as f:
-            self.assertIn(f.read().strip(), ("V4.12", "V4.13", "V4.13.1", "V4.13.2"))
+            self.assertIn(f.read().strip(), ("V4.12", "V4.13", "V4.13.1", "V4.13.2", "V4.13.3"))
 
     def test_k1_plan_mode_blocks_motion(self):
         import inspect

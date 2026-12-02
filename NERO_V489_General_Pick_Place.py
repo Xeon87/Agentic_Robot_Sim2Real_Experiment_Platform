@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-VERSION = "V4.13.2"
+VERSION = "V4.13.3"
 MARKER_V493 = "V4.9.3 TASK-START RECOVERY + SAFETY STOP + SINGULARITY + EGG ROLL"
 MARKER_V4101 = "V4.10.1 PITCH CHANGE + RIGID TWIN HOLD + BRIDGE FIX"
 MARKER_V4102 = "V4.10.2 RIGID WELD HOLD IN THE GUI SIMULATION"
@@ -1921,7 +1921,7 @@ def run_general_pick_place(io, task, mode="execute", agent=None, llm_cfg=None, r
                 raise RuntimeError("Task stopped by user")
             rounds += 1
             t_req = time.perf_counter()
-            resp = agent._post_responses(payload, api_key)
+            resp = sk.CK.post_abortable(agent, payload, api_key, [agent._stop_event.is_set, io.stop_ev.is_set])   # V4.13.3
             agent._log_usage(resp, model)
             agent._last_response_id = resp.get("id")
             calls = agent._function_calls(resp)
